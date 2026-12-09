@@ -58,49 +58,76 @@ def front_points(points, camera, size, rect):
     return points[keep]
 
 
-def _rect_in_preprocessed(box_q, shrink=0.10):
-    x0, y0, x1, y1 = box_q
+def _shrink(rect, share=0.10):
+    x0, y0, x1, y1 = rect
     w = x1 - x0
     h = y1 - y0
-    return (x0 + shrink * w, y0 + shrink * h, x1 - shrink * w, y1 - shrink * h)
+    return (x0 + share * w, y0 + share * h, x1 - share * w, y1 - share * h)
 
 
-def _detail_rect(box_q, window, detail_size):
-    """Map the box from preprocessed pixels into detail pixels, shrunk by 10%."""
-    cx, cy, side = window["cx"], window["cy"], window["side"]
-    left = cx - side / 2
-    top = cy - side / 2
-    scale = detail_size / side
-    x0, y0, x1, y1 = box_q
-    mapped = ((x0 - left) * scale, (y0 - top) * scale, (x1 - left) * scale, (y1 - top) * scale)
-    return _rect_in_preprocessed(mapped)
+def _focal(camera, size):
+    return size / (2.0 * math.tan(float(camera["camera_angle_x"]) / 2.0))
 
 
-def start_transform(info, z_front_global, z_front_detail):
-    """Similarity from detail frame to global frame, from the window geometry alone.
-
-    Derived by matching the image-space slope and offset of the window mapping.
-    Returns a 4 x 4 matrix.
-    """
-    camera = info["camera"]
+def global_px_to_detail_px(points, info):
+    """Map [N, 2] global preprocessed pixels to detail pixels through the shared camera centre."""
+    points = np.asarray(points, dtype=np.float64)
     R_g = float(info["global_R"])
-    d = float(camera["distance"])
-    f_g = R_g / (2.0 * math.tan(float(camera["camera_angle_x"]) / 2.0))
-    w = info["window_preprocessed"]
-    cx, cy, W = w["cx"], w["cy"], w["side"]
+    R_d = float(info["detail_R"])
+    f_g = _focal(info["camera"], R_g)
+    # Pixels follow the camera the image was rendered with, not the network's.
+    render_fov = float(info.get("detail_render_fov", info["detail_camera"]["camera_angle_x"]))
+    f_d = R_d / (2.0 * math.tan(render_fov / 2.0))
+    rays = np.column_stack([
+        (points[:, 0] - R_g / 2) / f_g,
+        -(points[:, 1] - R_g / 2) / f_g,
+        -np.ones(len(points)),
+    ])
+    q = rays @ np.array(info["detail_rotation"])  # rotation^T applied to each row
+    u = f_d * q[:, 0] / -q[:, 2] + R_d / 2
+    v = -f_d * q[:, 1] / -q[:, 2] + R_d / 2
+    return np.column_stack([u, v])
 
-    # The plan writes depth_d = d here. Using the detail's own median depth
-    # removes a 1.7% scale error on the synthetic test, where the detail
-    # surface sits at z = 0.02 rather than at z = 0.
-    depth_c = d - z_front_global
-    depth_d = d - z_front_detail
-    s = (W / R_g) * (depth_c / depth_d)
-    tx = (cx - R_g / 2) * depth_c / f_g
-    ty = -(cy - R_g / 2) * depth_c / f_g
-    tz = z_front_global - s * z_front_detail
+
+def _detail_rect(info, shrink=0.10):
+    """The user box mapped into detail pixels, as a bounding rectangle shrunk by `shrink` per side."""
+    x0, y0, x1, y1 = info["box_preprocessed"]
+    corners = global_px_to_detail_px([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], info)
+    lo = corners.min(axis=0)
+    hi = corners.max(axis=0)
+    return _shrink((lo[0], lo[1], hi[0], hi[1]), shrink)
+
+
+def start_transform(info, global_front, detail_front):
+    """Detail-frame to global-frame similarity from the two cameras.
+
+    The detail image is a pinhole view rendered with detail_render_fov from the
+    global camera centre, turned by detail_rotation toward the window. The
+    network reconstructs it as seen by detail_camera, at another field of view
+    and distance, as a correctly proportioned object. The real object is
+    therefore the network's, scaled uniformly by
+        sigma = k * depth_g / depth_d,  k = tan(render_fov / 2) / tan(network_fov / 2),
+    and anchored so the median front depth along the view ray matches:
+        p_g = A_g + sigma * Rot (p_d - A_d),
+    with A_d and A_g the median front points' depths on the two view axes.
+    With equal fields of view (k = 1) this is the shared-centre map
+    C_g + sigma * Rot (p_d - C_d).
+    """
+    rotation = np.array(info["detail_rotation"])
+    C_g = np.array([0.0, 0.0, float(info["camera"]["distance"])])
+    C_d = np.array([0.0, 0.0, float(info["detail_camera"]["distance"])])
+    network_fov = float(info["detail_camera"]["camera_angle_x"])
+    render_fov = float(info.get("detail_render_fov", network_fov))
+    k = math.tan(render_fov / 2.0) / math.tan(network_fov / 2.0)
+    ray = rotation @ np.array([0.0, 0.0, -1.0])
+    depth_g = float(np.median((global_front - C_g) @ ray))
+    depth_d = float(np.median(C_d[2] - detail_front[:, 2]))
+    sigma = k * depth_g / depth_d
+    A_g = C_g + depth_g * ray
+    A_d = C_d + depth_d * np.array([0.0, 0.0, -1.0])
     T = np.eye(4)
-    T[:3, :3] = np.eye(3) * s
-    T[:3, 3] = [tx, ty, tz]
+    T[:3, :3] = sigma * rotation
+    T[:3, 3] = A_g - sigma * rotation @ A_d
     return T
 
 
@@ -108,57 +135,62 @@ def _apply(T, points):
     return points @ T[:3, :3].T + T[:3, 3]
 
 
+def _rotation_angle(linear):
+    scale = float(np.cbrt(abs(np.linalg.det(linear))))
+    rotation = linear / scale
+    return scale, math.degrees(math.acos(np.clip((np.trace(rotation) - 1) / 2, -1, 1)))
+
+
 def align_detail(global_v, detail_v, info, log=print):
-    """Find the similarity that maps the detail mesh onto the global mesh.
+    """Find the transform that maps the detail mesh onto the global mesh.
 
     Returns {"T": 4x4 list, "scale", "median_err_voxels", "rotation_deg"}, and
-    the caller stores it in detail.json.
+    the caller stores it in detail.json. rotation_deg is the ICP correction on
+    top of the known view rotation; MAX_ROTATION_DEG applies to it.
     """
-    camera = info["camera"]
     R_g = int(info["global_R"])
     R_d = int(info["detail_R"])
-    box_q = info["box_preprocessed"]
-    window = info["window_preprocessed"]
 
-    global_front = front_points(global_v, camera, R_g, _rect_in_preprocessed(box_q))
-    detail_front = front_points(detail_v, camera, R_d, _detail_rect(box_q, window, R_d))
+    global_front = front_points(global_v, info["camera"], R_g, _shrink(info["box_preprocessed"]))
+    detail_front = front_points(detail_v, info["detail_camera"], R_d, _detail_rect(info))
     if len(global_front) < 10 or len(detail_front) < 10:
         raise RuntimeError("alignment failed: too few front points in the region")
 
-    z_front_global = float(np.median(global_front[:, 2]))
-    z_front_detail = float(np.median(detail_front[:, 2]))
-    T0 = start_transform(info, z_front_global, z_front_detail)
-
+    T0 = start_transform(info, global_front, detail_front)
     source = _subsample(_apply(T0, detail_front), MAX_DETAIL_SAMPLES, seed=0)
     target = _subsample(global_front, MAX_GLOBAL_SAMPLES, seed=1)
+    tree = cKDTree(global_front)
+    start_err = float(np.median(tree.query(_apply(T0, detail_front))[0])) / VOXEL
     # The plan's threshold of 1e-6 stops early on a slowly converging surface:
     # on the synthetic test it recovered 14% of a 1 cm offset. Zero threshold
     # runs the full iteration budget, and the synthetic test converges within it.
+    # Rigid refinement. The scale comes from the cameras: the detail camera's
+    # field of view fixes the region's size in the image, so the depth ratio
+    # sets s. Letting ICP scale freely shrank a nearly flat synthetic patch by
+    # 10% while it stayed on the surface.
     M, _, _ = trimesh.registration.icp(
         source, target, initial=np.eye(4), threshold=0.0, max_iterations=ICP_ITERATIONS,
-        reflection=False, translation=True, scale=True,
+        reflection=False, translation=True, scale=False,
     )
+    _, correction = _rotation_angle(M[:3, :3])
+    if correction > MAX_ROTATION_DEG:
+        raise RuntimeError(f"alignment rotated by {correction:.1f} degrees")
     T = M @ T0
+    scale, _ = _rotation_angle(T[:3, :3])
 
-    linear = T[:3, :3]
-    scale = float(np.cbrt(abs(np.linalg.det(linear))))
-    rotation = linear / scale
-    angle = math.degrees(math.acos(np.clip((np.trace(rotation) - 1) / 2, -1, 1)))
-    if angle > MAX_ROTATION_DEG:
-        raise RuntimeError(f"alignment rotated by {angle:.1f} degrees")
-
-    transformed = _apply(T, detail_front)
-    distances, _ = cKDTree(global_front).query(transformed)
+    distances, _ = tree.query(_apply(T, detail_front))
     median_err = float(np.median(distances)) / VOXEL
     log(
-        f"  Aligned detail: scale {scale:.4f}, rotation {angle:.2f} deg, "
-        f"median error {median_err:.2f} voxels ({len(detail_front):,} detail, {len(global_front):,} global front points)"
+        f"  Aligned detail: scale {scale:.4f}, ICP rotation {correction:.2f} deg, "
+        f"median error {start_err:.2f} -> {median_err:.2f} voxels "
+        f"({len(detail_front):,} detail, {len(global_front):,} global front points)"
     )
     return {
         "T": T.tolist(),
         "scale": scale,
         "median_err_voxels": median_err,
-        "rotation_deg": angle,
+        "start_err_voxels": start_err,
+        "rotation_deg": correction,
     }
 
 
@@ -169,6 +201,10 @@ def _front_depth_map(vertices, faces, camera, size, samples_per_pixel=2):
     samples_per_pixel samples per pixel of edge length. Pixels no surface reaches
     stay at -inf, which the depth weight reads as outside the model.
     """
+    return _rasterize_front(vertices, faces, camera, size, samples_per_pixel)
+
+
+def _rasterize_front(vertices, faces, camera, size, samples_per_pixel=2):
     vertices = np.asarray(vertices, dtype=np.float64)
     faces = np.asarray(faces, dtype=np.int64)
     tri = vertices[faces]
@@ -200,9 +236,31 @@ def _front_depth_map(vertices, faces, camera, size, samples_per_pixel=2):
             np.maximum.at(front, (iv, iu), points[:, 2])
     return front
 
+def detail_depth_field(detail_v, detail_f, info, size, close_px=3):
+    """The detail's camera-facing surface as a depth map in its own camera.
+
+    Returns (front, covered): front is the largest detail-frame z per detail
+    pixel; covered marks pixels the surface reaches, with holes narrower than
+    about 2 * close_px pixels closed and filled from their neighbours.
+    """
+    from scipy import ndimage
+
+    front = _rasterize_front(detail_v, detail_f, info["detail_camera"], size)
+    covered = np.isfinite(front)
+    closed = ndimage.binary_closing(covered, iterations=close_px)
+    fill = closed & ~covered
+    for _ in range(4 * close_px):
+        if not fill.any():
+            break
+        grown = ndimage.maximum_filter(np.where(np.isfinite(front), front, -np.inf), size=3)
+        front[fill] = grown[fill]
+        fill = closed & ~np.isfinite(front)
+    covered = np.isfinite(front)
+    return front, covered
+
+
 MAX_SUBGRID_VOXELS = 150_000_000
-# Voxels added around the transformed detail when cutting the sub-grid. The
-# exterior flood starts at the sub-grid corner, so this margin must be clear of the detail.
+# Voxels added around the detail's front surface when cutting the sub-grid.
 SUBGRID_MARGIN = 8
 # Feather width at the box edge, as a share of the box's shorter side.
 BOX_FEATHER = 0.15
@@ -219,84 +277,101 @@ def merge_detail(global_v, global_f, detail_v, detail_f, info, grid_res, taubin_
     frame to the global frame. The merge runs on the full model's voxel grid and
     returns one closed mesh (vertices, faces) in the grid frame.
 
+    The detail is used as a depth solid, not a rebuilt solid: everything behind
+    its camera-facing surface, along the detail camera's rays, counts as inside.
+    A detail reconstruction is an open bust, so the seal probe never finds a
+    closed interior: on the test face its enclosed volume kept growing (52% to
+    100%) and the rebuilt solid came back as a terraced skin. The front surface,
+    which is what the detail improves, is reliable.
+
     Blend weight: a box weight that feathers to zero at the box edge, times a
-    surface-band weight. The band is full outside the global solid, so detail
-    that protrudes is added. Inside, it reaches BAND voxels from the surface, so
-    the global back side and interior are kept. The plan's symmetric band would
-    never add a protrusion wider than BAND voxels.
+    camera-facing depth band below the full model's front, times a surface band
+    that is full outside the global solid (so protrusions are added) and reaches
+    BAND voxels inward (so the global back side and interior are kept), times
+    the detail's coverage (the full model is kept where the detail has no
+    surface).
     """
     from scipy import ndimage
 
-    from sculptor_ext.solid_mesh import (
-        _close_and_fill,
-        _voxelize_surface,
-        blur_solid,
-        solidify_grid,
-        surface_from_field,
-    )
+    from sculptor_ext.solid_mesh import blur_solid, solidify_grid, surface_from_field
 
     camera = info["camera"]
     R_g = int(info["global_R"])
+    R_d = int(info["detail_R"])
     box = info["box_preprocessed"]
     T = np.array(info["alignment"]["T"])
+    T_inv = np.linalg.inv(T)
+    sigma = float(np.cbrt(abs(np.linalg.det(T[:3, :3]))))
 
     G = solidify_grid(global_v, global_f, grid_res, log=log)
-    Dg = solidify_grid(detail_v, detail_f, 512, log=log)
-    Dm = surface_from_field(blur_solid(Dg.solid, FIELD_SIGMA), Dg.origin, Dg.pitch, 0)
-    del Dg
-    dverts = _apply(T, np.asarray(Dm.vertices, dtype=np.float64))
-    dfaces = np.asarray(Dm.faces, dtype=np.int64)
+    front_d, covered_d = detail_depth_field(detail_v, detail_f, info, R_d)
+    log(f"  Detail depth map: {int(covered_d.sum()):,} of {R_d * R_d:,} pixels covered")
 
     origin = G.origin
     pitch = G.pitch
     shape = np.array(G.solid.shape)
-    lo = np.floor((dverts.min(axis=0) - origin) / pitch).astype(np.int64) - SUBGRID_MARGIN
-    hi = np.ceil((dverts.max(axis=0) - origin) / pitch).astype(np.int64) + SUBGRID_MARGIN + 1
+    band_limit = max(1, round(0.04 * grid_res))
+    depth_band = band_limit * pitch
+
+    # Sub-grid: the detail's front surface inside the box, in the global frame,
+    # padded by the band and a margin.
+    detail_front = front_points(detail_v, info["detail_camera"], R_d, _detail_rect(info, shrink=0.0))
+    if len(detail_front) == 0:
+        raise RuntimeError("detail has no surface inside the box")
+    placed = _apply(T, detail_front)
+    pad_units = (band_limit + SUBGRID_MARGIN) * pitch
+    lo = np.floor((placed.min(axis=0) - pad_units - origin) / pitch).astype(np.int64)
+    hi = np.ceil((placed.max(axis=0) + pad_units - origin) / pitch).astype(np.int64) + 1
     lo = np.clip(lo, 0, shape - 1)
     hi = np.clip(hi, lo + 1, shape)
     sub_shape = hi - lo
     if int(np.prod(sub_shape.astype(np.int64))) > MAX_SUBGRID_VOXELS:
         raise RuntimeError("region too large")
     sub = tuple(slice(a, b) for a, b in zip(lo, hi))
-
-    # The detail as a solid on the sub-grid. Its surface is voxelized, then the
-    # exterior is flooded from the sub-grid corner, which lies outside the detail.
     sub_origin = origin + lo * pitch
-    surface = np.zeros(tuple(sub_shape), dtype=bool)
-    _voxelize_surface(dverts, dfaces, sub_origin, pitch, surface)
-    solid_d = _close_and_fill(surface, 1, 0.0, log)
-    del surface
 
-    # Voxel centres in the grid frame, using the same index convention as the
-    # marching cubes output (index i sits at origin + i * pitch).
+    # Voxel positions (marching cubes convention: index i at origin + i * pitch).
     xs = (sub_origin[0] + np.arange(sub_shape[0]) * pitch).astype(np.float32)
     ys = (sub_origin[1] + np.arange(sub_shape[1]) * pitch).astype(np.float32)
     zs = (sub_origin[2] + np.arange(sub_shape[2]) * pitch).astype(np.float32)
+
+    # Box and camera-facing depth weights, from the global camera.
     u, v = project_axes(xs[:, None, None], ys[None, :, None], zs[None, None, :], camera, R_g)
     x0, y0, x1, y1 = box
     edge = np.minimum(np.minimum(u - x0, x1 - u), np.minimum(v - y0, y1 - v))
-    w_box = np.clip(edge / (BOX_FEATHER * min(x1 - x0, y1 - y0)), 0, 1).astype(np.float32)
+    w = np.clip(edge / (BOX_FEATHER * min(x1 - x0, y1 - y0)), 0, 1).astype(np.float32)
     del edge
-
-    # Keep the blend to the camera-facing surface. The box is a projection, so
-    # without this it also covers the back of the object, which lies behind the
-    # front within the same pixels. The front depth is the largest z of the
-    # global surface in each pixel, and the blend fades out over the depth band
-    # below it.
-    depth_band = max(1, round(0.04 * grid_res)) * pitch
-    front = _front_depth_map(global_v, global_f, camera, R_g)
+    front_g = _front_depth_map(global_v, global_f, camera, R_g)
     pix_u = np.clip(np.floor(u), 0, R_g - 1).astype(np.int64)
     pix_v = np.clip(np.floor(v), 0, R_g - 1).astype(np.int64)
-    w_depth = np.clip(
-        (zs[None, None, :] - front[pix_v, pix_u] + depth_band) / (0.5 * depth_band), 0, 1,
+    del u, v
+    w *= np.clip(
+        (zs[None, None, :] - front_g[pix_v, pix_u] + depth_band) / (0.5 * depth_band), 0, 1,
     ).astype(np.float32)
-    del u, v, pix_u, pix_v, front
-    w_box = w_box * w_depth
-    del w_depth
+    del pix_u, pix_v, front_g
 
-    # Signed distance to the global surface on a padded region, so that the
-    # distance transform does not see the region's own border.
-    band_limit = max(1, round(0.04 * grid_res))
+    # The detail depth solid, evaluated per voxel in the detail camera.
+    grid_points = np.stack(np.meshgrid(xs, ys, zs, indexing="ij"), axis=-1).reshape(-1, 3)
+    in_detail = _apply(T_inv, grid_points.astype(np.float64))
+    del grid_points
+    du, dv, _ = project(in_detail, info["detail_camera"], R_d)
+    inside_px = (du >= 0) & (du < R_d) & (dv >= 0) & (dv < R_d)
+    iu = np.clip(np.floor(du).astype(np.int64), 0, R_d - 1)
+    iv = np.clip(np.floor(dv).astype(np.int64), 0, R_d - 1)
+    has = inside_px & covered_d[iv, iu]
+    # Depth behind the detail surface, in global units; a ramp about 2 voxels
+    # wide stands in for the blurred step of a voxel solid.
+    behind = np.where(has, (front_d[iv, iu] - in_detail[:, 2]) * sigma, -np.inf)
+    detail_field = np.clip(0.5 + behind / (4.0 * pitch), 0, 1).astype(np.float32).reshape(tuple(sub_shape))
+    has = has.reshape(tuple(sub_shape))
+    del in_detail, du, dv, iu, iv, behind, inside_px
+    # Feather the coverage edge so the blend does not step at the detail's silhouette.
+    coverage = ndimage.gaussian_filter(has.astype(np.float32), WEIGHT_SIGMA)
+    w *= np.clip(2.0 * coverage - 0.5, 0, 1)
+    del has, coverage
+
+    # Surface band: full outside the global solid, BAND voxels inward. The
+    # distance transform runs on a padded region so it does not see the border.
     pad = band_limit + 2
     rlo = np.clip(lo - pad, 0, shape)
     rhi = np.clip(hi + pad, rlo, shape)
@@ -305,19 +380,16 @@ def merge_detail(global_v, global_f, detail_v, detail_f, info, grid_res, taubin_
     offset = lo - rlo
     signed = signed[tuple(slice(o, o + n) for o, n in zip(offset, sub_shape))]
     inward = np.clip((band_limit - signed) / (0.5 * band_limit), 0, 1)
-    w_band = np.where(signed <= 0, 1.0, inward).astype(np.float32)
+    w *= np.where(signed <= 0, 1.0, inward).astype(np.float32)
     del signed, inward, solid_g_region
 
-    w = ndimage.gaussian_filter(w_box * w_band, WEIGHT_SIGMA)
-    del w_box, w_band
+    w = ndimage.gaussian_filter(w, WEIGHT_SIGMA)
 
     # One field, one marching cubes pass, so the seam is closed by construction.
     F = blur_solid(G.solid, FIELD_SIGMA)
     before = int(G.solid.sum())
-    F_sub = F[sub]
-    detail_field = blur_solid(solid_d, FIELD_SIGMA)
-    F[sub] = (1 - w) * F_sub + w * detail_field
-    del F_sub, detail_field, solid_d
+    F[sub] = (1 - w) * F[sub] + w * detail_field
+    del detail_field
 
     after = int((F > 0.5).sum())
     weighted = int((w > 0.5).sum())
@@ -327,3 +399,91 @@ def merge_detail(global_v, global_f, detail_v, detail_f, info, grid_res, taubin_
     )
     merged = surface_from_field(F, origin, pitch, taubin_iterations)
     return np.asarray(merged.vertices, dtype=np.float64), np.asarray(merged.faces, dtype=np.int64)
+
+
+COLOUR_GAIN_RANGE = (0.7, 1.4)
+
+
+def match_colour(detail, base, weights, channels=3):
+    """Shift the detail's colour channels to the full model's mean and spread.
+
+    The two runs see the same pixels but bake them a little differently (the
+    detail tends darker and more saturated), which shows as a patch. Each colour
+    channel is matched over the shared texels, weighted by the blend, with the
+    gain kept to a modest range so an odd region cannot blow it out.
+    """
+    weights = np.asarray(weights, dtype=np.float64)
+    if weights.sum() <= 0:
+        return detail
+    out = np.array(detail, dtype=np.float32, copy=True)
+    wn = weights / weights.sum()
+    for c in range(min(channels, out.shape[1])):
+        d, b = out[:, c].astype(np.float64), np.asarray(base[:, c], dtype=np.float64)
+        mu_d, mu_b = (wn * d).sum(), (wn * b).sum()
+        sd_d = np.sqrt((wn * (d - mu_d) ** 2).sum())
+        sd_b = np.sqrt((wn * (b - mu_b) ** 2).sum())
+        gain = np.clip(sd_b / sd_d if sd_d > 1e-6 else 1.0, *COLOUR_GAIN_RANGE)
+        out[:, c] = np.clip((d - mu_d) * gain + mu_b, 0.0, 1.0)
+    return out
+
+
+def detail_colour_sampler(
+    info, detail_coords, detail_attrs, detail_grid, mesh_v, mesh_f, global_grid, base_sampler, match=True,
+):
+    """Wrap the bake's voxel sampler to take colour from the detail inside the region.
+
+    The detail's texture voxels live in its own frame. Each bake position is
+    mapped into that frame with the inverse alignment and sampled there. The
+    colour blends from the full model's to the detail's with the same box
+    feather and camera-facing depth band as the geometry merge, and toward
+    whichever source's texture voxels lie nearer the merged surface.
+    """
+    T = np.array(info["alignment"]["T"])
+    T_inv = np.linalg.inv(T)
+    camera = info["camera"]
+    R_g = int(info["global_R"])
+    x0, y0, x1, y1 = info["box_preprocessed"]
+    feather = BOX_FEATHER * min(x1 - x0, y1 - y0)
+    voxel = 1.0 / global_grid
+    depth_band = max(1, round(0.04 * global_grid)) * voxel
+    front = _front_depth_map(mesh_v, mesh_f, camera, R_g)
+    detail_world = (np.asarray(detail_coords, dtype=np.float64) + 0.5) / detail_grid - 0.5
+    detail_tree = cKDTree(_apply(T, detail_world))
+    global_trees = {}
+
+    def sample(positions, voxel_coords, voxel_attrs, grid_size):
+        base = base_sampler(positions, voxel_coords, voxel_attrs, grid_size)
+        positions = np.asarray(positions, dtype=np.float64)
+        u, v, _ = project(positions, camera, R_g)
+        edge = np.minimum(np.minimum(u - x0, x1 - u), np.minimum(v - y0, y1 - v))
+        w = np.clip(edge / feather, 0, 1)
+        iu = np.clip(np.floor(u).astype(np.int64), 0, R_g - 1)
+        iv = np.clip(np.floor(v).astype(np.int64), 0, R_g - 1)
+        w *= np.clip((positions[:, 2] - front[iv, iu] + depth_band) / (0.5 * depth_band), 0, 1)
+        active = w > 0
+        if not active.any():
+            return base
+        # Take colour from whichever source lies nearer the merged surface. In
+        # the region's core the surface is the detail's; at the blend's edges
+        # it may sit nearer the full model's surface.
+        key = id(voxel_coords)
+        if key not in global_trees:
+            global_trees[key] = cKDTree((np.asarray(voxel_coords, dtype=np.float64) + 0.5) / grid_size - 0.5)
+        d_detail, _ = detail_tree.query(positions[active])
+        d_global, _ = global_trees[key].query(positions[active])
+        w[active] *= np.clip(0.5 + (d_global - d_detail) / (2.0 * voxel), 0, 1)
+        active = w > 0
+        if not active.any():
+            return base
+        detail = base_sampler(
+            _apply(T_inv, positions[active]).astype(np.float32), detail_coords, detail_attrs, detail_grid,
+        )
+        if match:
+            detail = match_colour(detail, base[active], w[active])
+        out = base.copy()
+        wa = w[active, None].astype(np.float32)
+        out[active] = (1 - wa) * base[active] + wa * detail
+        print(f"    Detail colour: {int((w > 0.5).sum()):,} of {len(w):,} texels from the detail", flush=True)
+        return out
+
+    return sample

@@ -44,9 +44,14 @@ def _info():
     side = 1.3 * (box[2] - box[0])
     T = np.eye(4)
     T[:3, :3] *= S
+    # The detail frame is 3x the global frame, so a camera at 3x the distance
+    # with the same field of view sees every point at the same pixel.
     return {
         "camera": CAMERA,
         "global_R": R_G,
+        "detail_R": R_G,
+        "detail_camera": {"camera_angle_x": CAMERA["camera_angle_x"], "distance": CAMERA["distance"] / S},
+        "detail_rotation": np.eye(3).tolist(),
         "box_preprocessed": box,
         "window_preprocessed": {"cx": cx, "cy": cy, "side": side},
         "alignment": {"T": T.tolist()},

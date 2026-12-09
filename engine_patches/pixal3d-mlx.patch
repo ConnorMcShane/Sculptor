@@ -200,10 +200,10 @@ index 16e5d5f..0db62a0 100644
      # Extract proj features for texture stage
      # Same image_size tradeoff as shape HR
 diff --git a/resume_pixal3d.py b/resume_pixal3d.py
-index d415f33..5f7f0e7 100644
+index d415f33..3fbc6d2 100644
 --- a/resume_pixal3d.py
 +++ b/resume_pixal3d.py
-@@ -29,6 +29,30 @@ from generate_pixal3d import (
+@@ -29,6 +29,56 @@ from generate_pixal3d import (
  )
  
  
@@ -231,10 +231,36 @@ index d415f33..5f7f0e7 100644
 +    return solidify
 +
 +
++def _use_detail_colour(detail_dir, vertices, faces, grid_size):
++    """Make the bake take colour from the detail's texture voxels inside the region.
++
++    Needs DIR/ckpt/texture.npz from a full detail run (--save-checkpoints DIR/ckpt).
++    Without it, the merged surface keeps the full model's colour.
++    """
++    import json
++    import trellmlx.texture_bake as texture_bake
++    from sculptor_ext.region_merge import detail_colour_sampler
++
++    texture_path = os.path.join(detail_dir, "ckpt", "texture.npz")
++    if not os.path.exists(texture_path):
++        print("  Detail colour: no detail texture checkpoint; keeping the full model's colour", flush=True)
++        return
++    with open(os.path.join(detail_dir, "detail.json")) as fh:
++        info = json.load(fh)
++    with open(os.path.join(detail_dir, "ckpt", "shape_latent.json")) as fh:
++        detail_grid = int(json.load(fh)["hr_resolution"])
++    texture = np.load(texture_path)
++    texture_bake.sample_voxel_attrs_fast = detail_colour_sampler(
++        info, texture["tex_coords"][:, 1:4], texture["tex_out"], detail_grid,
++        vertices, faces, grid_size, texture_bake.sample_voxel_attrs_fast,
++    )
++    print(f"  Detail colour: {len(texture['tex_out']):,} detail texture voxels at grid {detail_grid}", flush=True)
++
++
  def main():
      parser = argparse.ArgumentParser(description="Resume Pixal3D from checkpoint")
      parser.add_argument("--image", required=True)
-@@ -41,6 +65,18 @@ def main():
+@@ -41,6 +91,18 @@ def main():
      parser.add_argument("--no-rembg", action="store_true")
      parser.add_argument("--no-cleanup", action="store_true")
      parser.add_argument("--keep-largest", action="store_true")
@@ -253,7 +279,7 @@ index d415f33..5f7f0e7 100644
      args = parser.parse_args()
  
      mx.random.seed(args.seed)
-@@ -118,111 +154,135 @@ def main():
+@@ -118,111 +180,135 @@ def main():
      print(f"  Extracted: {time.perf_counter()-t0:.1f}s ({len(vertices):,}V {len(faces):,}F)", flush=True)
  
      from generate import _cleanup_and_simplify_mesh
@@ -483,7 +509,7 @@ index d415f33..5f7f0e7 100644
  
      # === Stage 6: Texture Bake + GLB ===
      print("\n=== Stage 6: Texture Bake + GLB ===", flush=True)
-@@ -230,8 +290,7 @@ def main():
+@@ -230,13 +316,15 @@ def main():
      import trimesh
      from trimesh.visual.material import PBRMaterial
  
@@ -493,7 +519,15 @@ index d415f33..5f7f0e7 100644
  
      t0 = time.perf_counter()
      uv_verts, uv_faces, uvs, vmapping = uv_unwrap(vertices, faces)
-@@ -267,6 +326,13 @@ def main():
+     print(f"  UV unwrap: {len(uv_verts):,}V {len(uv_faces):,}F ({time.perf_counter()-t0:.1f}s)", flush=True)
+ 
++    if args.detail:
++        _use_detail_colour(args.detail, vertices, faces, mesh_grid_size)
++
+     base_color, metallic_roughness, alpha_mode = bake_texture(
+         uv_verts, uv_faces, uvs, vmapping,
+         tex_coords_spatial, tex_np, mesh_grid_size,
+@@ -267,6 +355,13 @@ def main():
      )
  
      os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
