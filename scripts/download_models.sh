@@ -54,6 +54,9 @@ if [[ ! -f "$PIXAL/tex_dec_next_dc_f16c32_fp16.safetensors" && ! -f "$TRELLIS4B/
     --include ckpts/tex_dec_next_dc_f16c32_fp16.safetensors
 fi
 
+# MoGe-2 estimates the camera field of view (MIT licence, public, no token needed).
+"$HF" download Ruicheng/moge-2-vitl
+
 NAF_DIR="$ENGINE_ROOT/weights"
 mkdir -p "$NAF_DIR"
 if [[ ! -f "$NAF_DIR/naf_release.safetensors" ]]; then

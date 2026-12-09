@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -182,3 +183,77 @@ def test_job_files_are_served_with_no_cache(tmp_path: Path, monkeypatch) -> None
         assert response.status_code == 200, path
         assert response.headers["cache-control"] == "no-cache", path
     main.manager.jobs.pop(job_id, None)
+
+
+def test_engine_env_puts_engine_and_sculptor_ext_on_pythonpath(monkeypatch) -> None:
+    monkeypatch.setenv("HFTOKEN", "token-from-env")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    env = main._engine_env()
+    entries = env["PYTHONPATH"].split(os.pathsep)
+    assert entries == [str(main.ENGINE_ROOT), str(main.ENGINE_EXT_ROOT)]
+    assert env["HF_TOKEN"] == "token-from-env"
+
+
+class _FakeProcess:
+    pid = 4242
+
+    def __init__(self, return_code: int) -> None:
+        self._return_code = return_code
+
+    def wait(self) -> int:
+        return self._return_code
+
+
+@pytest.mark.parametrize("return_code", [0, 1])
+@pytest.mark.parametrize("path", ["generate", "resume"])
+def test_engine_runner_records_outcome_for_generate_and_resume(
+    tmp_path: Path, monkeypatch, path: str, return_code: int,
+) -> None:
+    import time
+
+    job_id = f"00000000-0000-0000-0000-0000000000{'1' if path == 'generate' else '2'}{return_code}"
+    job_dir = tmp_path / job_id
+    job_dir.mkdir()
+    if return_code == 0:
+        (job_dir / "model.glb").write_bytes(b"glTF")
+    monkeypatch.setattr(main, "JOBS_ROOT", tmp_path)
+    monkeypatch.setattr(main, "REGISTRY_PATH", tmp_path / "jobs.json")
+    monkeypatch.setattr(main.subprocess, "Popen", lambda *args, **kwargs: _FakeProcess(return_code))
+
+    manager = main.JobManager()
+    job = {
+        "id": job_id, "status": "running", "stage": "Starting", "started_at": time.time(),
+        "settings": {}, "error": None,
+    }
+    manager.jobs[job_id] = job
+    if path == "generate":
+        manager._command = lambda job, input_path: ["fake-engine"]
+        manager._run(job_id, tmp_path / "input.png")
+    else:
+        manager._execute_resume(job, ["fake-engine"])
+
+    assert job["finished_at"] is not None
+    if return_code == 0:
+        assert job["status"] == "completed"
+        assert job["stage"] == "Complete"
+        assert job["error"] is None
+    else:
+        assert job["status"] == "failed"
+        assert job["stage"] == "Failed"
+        assert job["error"]
+    assert job_id not in manager.processes
+    manager.jobs.pop(job_id, None)
+
+
+def test_inspect_setup_reports_moge_weights(tmp_path: Path) -> None:
+    missing_python = tmp_path / "no-python"
+    result = main.inspect_setup(home=tmp_path, engine_root=tmp_path, inference_python=missing_python,
+                                disk_path=tmp_path)
+    assert result["models"]["moge_available"] is False
+
+    snapshot = tmp_path / ".cache" / "huggingface" / "hub" / "models--Ruicheng--moge-2-vitl" / "snapshots" / "abc"
+    snapshot.mkdir(parents=True)
+    (snapshot / "model.pt").write_bytes(b"weights")
+    result = main.inspect_setup(home=tmp_path, engine_root=tmp_path, inference_python=missing_python,
+                                disk_path=tmp_path)
+    assert result["models"]["moge_available"] is True

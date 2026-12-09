@@ -77,10 +77,10 @@ Hugging Face model files stay in the standard `~/.cache/huggingface/hub` cache.
 
 ## How the solid rebuild works
 
-The upstream dual-grid extractor produces a surface that often has open boundaries and non-manifold edges, which is why hair and thin features can look shredded when simplified. Sculptor rebuilds the mesh before simplifying it (`engine/pixal3d-mlx/trellmlx/solid_mesh.py`):
+The upstream dual-grid extractor produces a surface that often has open boundaries and non-manifold edges, which is why hair and thin features can look shredded when simplified. Sculptor rebuilds the mesh before simplifying it (`engine_ext/sculptor_ext/solid_mesh.py`):
 
 1. Open boundary loops are capped.
-2. The surface is voxelized on the watertight grid and sealed morphologically.
+2. The surface is voxelized on the watertight grid and sealed morphologically. The seal radius is chosen automatically: a coarse probe picks the smallest radius that fills the interior, so a thin hollow skin is not kept.
 3. The exterior is flood-filled, and the enclosed volume is re-extracted with marching cubes.
 4. Taubin smoothing removes voxel stair-steps without shrinking the shape.
 5. Decimation to the target face count runs on the closed mesh.
@@ -98,14 +98,16 @@ npm --prefix frontend test
 npm --prefix frontend run build
 ```
 
-The inference environment is isolated in `.inference-venv`, and the upstream checkout lives in the git-ignored `engine/` directory. Run `./scripts/setup_runtime.sh` (or use the setup screen) to install or update it.
+The inference environment is isolated in `.inference-venv`. The engine is the upstream Pixal3D-MLX project, pinned to the commit in `engine_patches/BASE_COMMIT` and cloned into the git-ignored `engine/` directory. Sculptor's engine changes are kept in `engine_patches/pixal3d-mlx.patch`, which `./scripts/setup_runtime.sh` applies on top of that commit. After editing the engine clone, run `./scripts/refresh_engine_patch.sh` to update the patch. Run `./scripts/setup_runtime.sh` (or use the setup screen) to install or update it.
 
 ## Project layout
 
 ```text
 backend/       FastAPI service: uploads, jobs, setup, STL conversion
 frontend/      React + TypeScript + Vite interface (vitest tests)
-engine/        Pixal3D-MLX checkout with the solid rebuild (git-ignored)
+engine/        Pixal3D-MLX checkout, pinned and patched (git-ignored)
+engine_ext/    Sculptor modules the engine imports (solid rebuild)
+engine_patches/ Pinned engine commit and the patch applied to it
 scripts/       Runtime setup, model download and NAF conversion
 tests/         Backend tests
 ```

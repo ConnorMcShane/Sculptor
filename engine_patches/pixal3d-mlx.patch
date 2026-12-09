@@ -1,0 +1,225 @@
+diff --git a/generate.py b/generate.py
+index 28c1246..fdb0fa8 100644
+--- a/generate.py
++++ b/generate.py
+@@ -95,6 +95,8 @@ def _cleanup_and_simplify_mesh(
+     keep_largest=False,
+     cleanup_mesh=None,
+     simplify=None,
++    solid_grid=None,
++    smoothing_passes=10,
+     log=print,
+ ):
+     """Run mesh cleanup and multi-pass simplification.
+@@ -116,24 +118,36 @@ def _cleanup_and_simplify_mesh(
+         from trellmlx.mesh_cleanup import orient_faces_by_adjacency
+         return orient_faces_by_adjacency(vertices, faces, verbose=False)
+ 
+-    if not no_cleanup:
+-        if cleanup_mesh is None:
+-            from trellmlx.mesh_cleanup import cleanup_mesh as local_cleanup
+-
+-            component_filter_applied = False
+-
+-            def cleanup_mesh(vertices, faces, **kwargs):
+-                # The first pass filters components before splitting
+-                # non-manifold edges. Later passes must not reinterpret the
+-                # fragments that split produced as new debris (trellis2mlx
+-                # d642ab6).
+-                nonlocal component_filter_applied
+-                if component_filter_applied:
+-                    kwargs["min_component_area"] = 0
+-                    kwargs["keep_largest"] = False
+-                result = local_cleanup(vertices, faces, **kwargs)
+-                component_filter_applied = True
+-                return result
++    component_filter_applied = False
++    solidified = False
++    if not no_cleanup and cleanup_mesh is None:
++        from trellmlx.mesh_cleanup import cleanup_mesh as local_cleanup
++
++        def cleanup_mesh(vertices, faces, **kwargs):
++            # The first pass filters components before splitting
++            # non-manifold edges. Later passes must not reinterpret the
++            # fragments that split produced as new debris (trellis2mlx
++            # d642ab6).
++            nonlocal component_filter_applied
++            if component_filter_applied:
++                kwargs["min_component_area"] = 0
++                kwargs["keep_largest"] = False
++            result = local_cleanup(vertices, faces, **kwargs)
++            component_filter_applied = True
++            return result
++
++    if not no_cleanup and solid_grid:
++        # Rebuilding a closed surface replaces the first cleanup pass: the raw
++        # dual-grid mesh is non-manifold, and simplifying it keeps the damage.
++        from sculptor_ext.solid_mesh import solidify_mesh
++        t0 = time.perf_counter()
++        vertices, faces = solidify_mesh(
++            vertices, faces, grid_res=solid_grid, taubin_iterations=smoothing_passes, log=log,
++        )
++        log(f"  Solidify: {time.perf_counter()-t0:.1f}s", flush=True)
++        component_filter_applied = True  # solid bodies were already filtered
++        solidified = True
++    elif not no_cleanup:
+         t0 = time.perf_counter()
+         vertices, faces = cleanup_mesh(vertices, faces, keep_largest=keep_largest, do_fix_normals=False)
+         log(f"  Cleanup pass 1: {time.perf_counter()-t0:.1f}s", flush=True)
+@@ -143,7 +157,13 @@ def _cleanup_and_simplify_mesh(
+ 
+     if simplify is None:
+         import fast_simplification
+-        simplify = fast_simplification.simplify
++        if solidified:
++            # Decimating the closed solid at agg=3 keeps it manifold: verified
++            # watertight with zero non-manifold edges at 500k, 200k and 100k faces.
++            def simplify(vertices, faces, **kwargs):
++                return fast_simplification.simplify(vertices, faces, agg=3.0, **kwargs)
++        else:
++            simplify = fast_simplification.simplify
+ 
+     # Pass 1: Aggressive simplify to 3x target, then cleanup
+     t0 = time.perf_counter()
+@@ -154,7 +174,7 @@ def _cleanup_and_simplify_mesh(
+             vertices, faces, target_reduction=1.0 - ratio,
+         )
+         log(f"  Coarse simplify: {len(faces):,}F ({time.perf_counter()-t0:.1f}s)", flush=True)
+-        if not no_cleanup:
++        if not no_cleanup and not solidified:
+             vertices, faces = cleanup_mesh(vertices, faces, keep_largest=keep_largest, do_fix_normals=False, verbose=False)
+ 
+     if len(faces) <= target_faces:
+@@ -178,7 +198,9 @@ def _cleanup_and_simplify_mesh(
+             break
+     log(f"  Final simplify: {len(vertices):,}V {len(faces):,}F "
+         f"({time.perf_counter()-t0:.1f}s)", flush=True)
+-    if did_final_simplify and not no_cleanup:
++    if did_final_simplify and not no_cleanup and not solidified:
++        # Post-simplify cleanup splits pinches and fills them with incoherent
++        # caps, which breaks a solidified mesh. Orientation is still enforced.
+         t0 = time.perf_counter()
+         vertices, faces = cleanup_mesh(vertices, faces, keep_largest=keep_largest)
+         log(f"  Cleanup pass 2: {time.perf_counter()-t0:.1f}s", flush=True)
+diff --git a/generate_pixal3d.py b/generate_pixal3d.py
+index 16e5d5f..b73b766 100644
+--- a/generate_pixal3d.py
++++ b/generate_pixal3d.py
+@@ -288,11 +288,23 @@ def main():
+                         help="Resume from checkpoints — redirects to resume_pixal3d.py")
+     parser.add_argument("--no-cleanup", action="store_true")
+     parser.add_argument("--keep-largest", action="store_true")
++    parser.add_argument("--solid-grid", type=int, default=None,
++                        help="Voxel grid for the watertight rebuild (default: resolution capped at 768; 0 disables)")
++    parser.add_argument("--smoothing-passes", type=int, default=10,
++                        help="Taubin smoothing passes on the rebuilt surface (0 disables; more is smoother, less detail)")
+     parser.add_argument("--texture-size", type=int, default=1024)
+     parser.add_argument("--quantize", type=int, default=0, choices=[0, 4, 8],
+                         help="Quantize flow models (0=off, 4=INT4, 8=INT8). Reduces memory ~4-6x.")
+     parser.add_argument("--ss-only", action="store_true",
+                         help="Run only sparse structure stage (for debugging)")
++    parser.add_argument("--shape-steps", type=int, default=12,
++                        help="Denoising steps for the shape latents (more = finer geometry, slower)")
++    parser.add_argument("--shape-guidance", type=float, default=7.5,
++                        help="Classifier-free guidance strength for shape (higher = closer to the input image, can add noise)")
++    parser.add_argument("--texture-steps", type=int, default=12,
++                        help="Denoising steps for the texture latents (more = cleaner colour, slower)")
++    parser.add_argument("--texture-guidance", type=float, default=1.0,
++                        help="Guidance strength for texture (1.0 = none; higher = stronger image colour, can oversaturate)")
+     args = parser.parse_args()
+ 
+     # Redirect --resume to the dedicated resume script
+@@ -311,6 +323,11 @@ def main():
+             cmd.append("--no-cleanup")
+         if args.keep_largest:
+             cmd.append("--keep-largest")
++        if args.solid_grid is not None:
++            cmd.extend(["--solid-grid", str(args.solid_grid)])
++        cmd.extend(["--smoothing-passes", str(args.smoothing_passes)])
++        cmd.extend(["--texture-steps", str(args.texture_steps),
++                    "--texture-guidance", str(args.texture_guidance)])
+         if args.fov > 0:
+             cmd.extend(["--fov", str(args.fov)])
+         print(f"Resuming via resume_pixal3d.py --ckpt {args.resume}", flush=True)
+@@ -471,8 +488,8 @@ def main():
+     from trellmlx.models.pixal3d_flow import Pixal3DSLatFlowModel
+     from trellmlx.models.shape_slat_decoder import SLatDecoder
+ 
+-    SHAPE_SAMPLER = dict(steps=12, guidance_strength=7.5, guidance_rescale=0.5,
+-                         guidance_interval=(0.6, 1.0), rescale_t=3.0)
++    SHAPE_SAMPLER = dict(steps=args.shape_steps, guidance_strength=args.shape_guidance,
++                         guidance_rescale=0.5, guidance_interval=(0.6, 1.0), rescale_t=3.0)
+ 
+     # Extract proj features for shape LR stage (grid=32, image=512, NAF→proj_in=2048)
+     # Note: without NAF upsampling, proj_in=1024. The Pixal3D shape models
+@@ -649,11 +666,14 @@ def main():
+ 
+     # Use the same multi-pass cleanup+simplify as trellis2mlx generate.py
+     from generate import _cleanup_and_simplify_mesh
++    from sculptor_ext.solid_mesh import resolve_solid_grid
+     vertices, faces = _cleanup_and_simplify_mesh(
+         vertices, faces,
+         target_faces=args.target_faces,
+         no_cleanup=args.no_cleanup,
+         keep_largest=args.keep_largest,
++        solid_grid=resolve_solid_grid(args.solid_grid, hr_resolution),
++        smoothing_passes=args.smoothing_passes,
+     )
+ 
+     if save_ckpts:
+@@ -669,8 +689,8 @@ def main():
+     # === Stage 4: Texture (proj, 1024) ===
+     print("\n=== Stage 4: Texture SLat (proj, 1024) ===", flush=True)
+ 
+-    TEX_SAMPLER = dict(steps=12, guidance_strength=1.0, guidance_rescale=0.0,
+-                       guidance_interval=(0.6, 0.9), rescale_t=3.0)
++    TEX_SAMPLER = dict(steps=args.texture_steps, guidance_strength=args.texture_guidance,
++                       guidance_rescale=0.0, guidance_interval=(0.6, 0.9), rescale_t=3.0)
+ 
+     # Extract proj features for texture stage
+     # Same image_size tradeoff as shape HR
+diff --git a/resume_pixal3d.py b/resume_pixal3d.py
+index d415f33..84899a7 100644
+--- a/resume_pixal3d.py
++++ b/resume_pixal3d.py
+@@ -41,6 +41,14 @@ def main():
+     parser.add_argument("--no-rembg", action="store_true")
+     parser.add_argument("--no-cleanup", action="store_true")
+     parser.add_argument("--keep-largest", action="store_true")
++    parser.add_argument("--solid-grid", type=int, default=None,
++                        help="Voxel grid for the watertight rebuild (default: resolution capped at 768; 0 disables)")
++    parser.add_argument("--texture-steps", type=int, default=12,
++                        help="Denoising steps for the texture latents (more = cleaner colour, slower)")
++    parser.add_argument("--texture-guidance", type=float, default=1.0,
++                        help="Guidance strength for texture (1.0 = none; higher = stronger image colour, can oversaturate)")
++    parser.add_argument("--smoothing-passes", type=int, default=10,
++                        help="Taubin smoothing passes on the rebuilt surface (0 disables; more is smoother, less detail)")
+     args = parser.parse_args()
+ 
+     mx.random.seed(args.seed)
+@@ -118,11 +126,14 @@ def main():
+     print(f"  Extracted: {time.perf_counter()-t0:.1f}s ({len(vertices):,}V {len(faces):,}F)", flush=True)
+ 
+     from generate import _cleanup_and_simplify_mesh
++    from sculptor_ext.solid_mesh import resolve_solid_grid
+     vertices, faces = _cleanup_and_simplify_mesh(
+         vertices, faces,
+         target_faces=args.target_faces,
+         no_cleanup=args.no_cleanup,
+         keep_largest=args.keep_largest,
++        solid_grid=resolve_solid_grid(args.solid_grid, hr_resolution),
++        smoothing_passes=args.smoothing_passes,
+     )
+ 
+     # === DINOv3 + NAF for texture conditioning ===
+@@ -149,8 +160,8 @@ def main():
+     print("\n=== Stage 4: Texture SLat ===", flush=True)
+     from trellmlx.models.pixal3d_flow import Pixal3DSLatFlowModel
+ 
+-    TEX_SAMPLER = dict(steps=12, guidance_strength=1.0, guidance_rescale=0.0,
+-                       guidance_interval=(0.6, 0.9), rescale_t=3.0)
++    TEX_SAMPLER = dict(steps=args.texture_steps, guidance_strength=args.texture_guidance,
++                       guidance_rescale=0.0, guidance_interval=(0.6, 0.9), rescale_t=3.0)
+ 
+     tex_image_size = 1024
+     tex_naf_size = 512

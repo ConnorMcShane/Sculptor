@@ -31,6 +31,8 @@ DATA_ROOT = Path(os.environ.get(
 ENGINE_ROOT = Path(os.environ.get(
     "PIXAL3D_ENGINE_ROOT", PROJECT_ROOT / "engine" / "pixal3d-mlx",
 )).expanduser()
+# Versioned Sculptor modules that the engine imports (see engine_ext/README.md).
+ENGINE_EXT_ROOT = PROJECT_ROOT / "engine_ext"
 INFERENCE_PYTHON = Path(os.environ.get(
     "PIXAL3D_PYTHON", PROJECT_ROOT / ".inference-venv" / "bin" / "python",
 )).expanduser()
@@ -106,6 +108,15 @@ def _mesh_flags(settings: dict[str, Any]) -> list[str]:
     elif solid_grid:
         flags.extend(["--solid-grid", str(solid_grid)])
     return flags
+
+
+def _engine_env() -> dict[str, str]:
+    """Environment for engine subprocesses: engine and sculptor_ext on PYTHONPATH."""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join([str(ENGINE_ROOT), str(ENGINE_EXT_ROOT)])
+    if env.get("HFTOKEN") and not env.get("HF_TOKEN"):
+        env["HF_TOKEN"] = env["HFTOKEN"]
+    return env
 
 
 def _sampler_flags(settings: dict[str, Any], *, texture_only: bool = False) -> list[str]:
@@ -304,42 +315,10 @@ class JobManager:
     def _run(self, job_id: str, input_path: Path) -> None:
         job = self.jobs[job_id]
         command = self._command(job, input_path)
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(ENGINE_ROOT)
-        if env.get("HFTOKEN") and not env.get("HF_TOKEN"):
-            env["HF_TOKEN"] = env["HFTOKEN"]
-        log_path = _log_path(job_id)
-        try:
-            with log_path.open("ab") as log:
-                process = subprocess.Popen(
-                    command, cwd=ENGINE_ROOT, env=env, stdout=log,
-                    stderr=subprocess.STDOUT, start_new_session=True,
-                )
-                with self.lock:
-                    self.processes[job_id] = process
-                    job["pid"] = process.pid
-                    job["stage"] = "Loading local model weights"
-                    self.save()
-                return_code = process.wait()
-            with self.lock:
-                self.processes.pop(job_id, None)
-                job["finished_at"] = _now()
-                job["duration_seconds"] = round(time.time() - job["started_at"], 1)
-                if job["status"] == "cancelled":
-                    job["stage"] = "Cancelled"
-                elif return_code == 0 and (JOBS_ROOT / job_id / "model.glb").is_file():
-                    job.update(status="completed", stage="Complete", error=None)
-                else:
-                    lines = _tail(log_path)
-                    detail = next((line.strip() for line in reversed(lines) if line.strip()), "No diagnostic output was captured.")
-                    job.update(status="failed", stage="Failed", error=_actionable_error(detail, lines))
-                self.save()
-        except Exception as error:
-            with self.lock:
-                self.processes.pop(job_id, None)
-                job.update(status="failed", stage="Failed", finished_at=_now(),
-                            error=f"Could not start Pixal3D: {error}")
-                self.save()
+        self._execute(
+            job, command, action="start", fallback="No diagnostic output was captured.",
+            start_stage="Loading local model weights",
+        )
 
     def cancel(self, job_id: str) -> dict[str, Any]:
         with self.lock:
@@ -402,38 +381,56 @@ class JobManager:
         self._execute_resume(job, command)
 
     def _execute_resume(self, job: dict[str, Any], command: list[str]) -> None:
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(ENGINE_ROOT)
-        if env.get("HFTOKEN") and not env.get("HF_TOKEN"):
-            env["HF_TOKEN"] = env["HFTOKEN"]
-        log_path = _log_path(job["id"])
+        self._execute(job, command, action="resume", fallback="Resume failed.")
+
+    def _execute(
+        self,
+        job: dict[str, Any],
+        command: list[str],
+        *,
+        action: str,
+        fallback: str,
+        start_stage: str | None = None,
+    ) -> None:
+        """Run one engine command for a job and record its outcome.
+
+        action names the operation in errors ("start" or "resume"). fallback is the
+        message used when the log has no lines to report.
+        """
+        job_id = job["id"]
+        env = _engine_env()
+        log_path = _log_path(job_id)
         try:
             with log_path.open("ab") as log:
-                process = subprocess.Popen(command, cwd=ENGINE_ROOT, env=env,
-                                           stdout=log, stderr=subprocess.STDOUT,
-                                           start_new_session=True)
+                process = subprocess.Popen(
+                    command, cwd=ENGINE_ROOT, env=env, stdout=log,
+                    stderr=subprocess.STDOUT, start_new_session=True,
+                )
                 with self.lock:
-                    self.processes[job["id"]] = process
+                    self.processes[job_id] = process
                     job["pid"] = process.pid
+                    if start_stage:
+                        job["stage"] = start_stage
                     self.save()
                 return_code = process.wait()
             with self.lock:
-                self.processes.pop(job["id"], None)
+                self.processes.pop(job_id, None)
                 job["finished_at"] = _now()
                 job["duration_seconds"] = round(time.time() - job["started_at"], 1)
                 if job["status"] == "cancelled":
                     job["stage"] = "Cancelled"
-                elif return_code == 0 and (JOBS_ROOT / job["id"] / "model.glb").is_file():
+                elif return_code == 0 and (JOBS_ROOT / job_id / "model.glb").is_file():
                     job.update(status="completed", stage="Complete", error=None)
                 else:
                     lines = _tail(log_path)
-                    detail = next((line.strip() for line in reversed(lines) if line.strip()), "Resume failed.")
+                    detail = next((line.strip() for line in reversed(lines) if line.strip()), fallback)
                     job.update(status="failed", stage="Failed", error=_actionable_error(detail, lines))
                 self.save()
         except Exception as error:
             with self.lock:
+                self.processes.pop(job_id, None)
                 job.update(status="failed", stage="Failed", finished_at=_now(),
-                            error=f"Could not resume Pixal3D: {error}")
+                           error=f"Could not {action} Pixal3D: {error}")
                 self.save()
 
     def public(self, job: dict[str, Any]) -> dict[str, Any]:
@@ -663,6 +660,10 @@ def inspect_setup(
                  "models--facebook--dinov3-vitl16-pretrain-lvd1689m" / "snapshots")
     dino_files = list(dino_root.glob("*/*.safetensors")) if dino_root.is_dir() else []
     naf_file = engine_root / "weights" / "naf_release.safetensors"
+    moge_root = (home / ".cache" / "huggingface" / "hub" /
+                 "models--Ruicheng--moge-2-vitl" / "snapshots")
+    moge_available = moge_root.is_dir() and (
+        any(moge_root.glob("*/model.pt")) or any(moge_root.glob("*/*.safetensors")))
 
     mlx_available = False
     mlx_device = None
@@ -712,6 +713,7 @@ def inspect_setup(
             "pixal3d_directory": str(pixal_dir),
             "dinov3_available": bool(dino_files), "dinov3_directory": str(dino_root),
             "naf_available": naf_file.is_file(), "naf_path": str(naf_file),
+            "moge_available": moge_available, "moge_directory": str(moge_root),
             "sparse_decoder_available": ss_decoder_available,
             "texture_decoder_available": tex_decoder_available,
         },
