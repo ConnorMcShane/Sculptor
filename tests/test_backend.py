@@ -137,6 +137,33 @@ def test_mesh_flags_follow_settings_and_fall_back_for_old_jobs() -> None:
     assert main._mesh_flags({}) == ["--smoothing-passes", "10"]
 
 
+def test_sampler_flags_follow_settings_and_skip_missing_keys() -> None:
+    settings = {
+        "shape_steps": 20, "shape_guidance": 5.5,
+        "texture_steps": 16, "texture_guidance": 1.5,
+    }
+    assert main._sampler_flags(settings) == [
+        "--shape-steps", "20", "--shape-guidance", "5.5",
+        "--texture-steps", "16", "--texture-guidance", "1.5",
+    ]
+    assert main._sampler_flags(settings, texture_only=True) == [
+        "--texture-steps", "16", "--texture-guidance", "1.5",
+    ]
+    assert main._sampler_flags({}) == []
+
+
+def test_sampler_settings_are_validated() -> None:
+    import pydantic
+
+    with pytest.raises(pydantic.ValidationError):
+        main.GenerationSettings(shape_steps=3)
+    with pytest.raises(pydantic.ValidationError):
+        main.GenerationSettings(texture_guidance=11)
+    defaults = main.GenerationSettings()
+    assert (defaults.shape_steps, defaults.shape_guidance) == (12, 7.5)
+    assert (defaults.texture_steps, defaults.texture_guidance) == (12, 1.0)
+
+
 def test_job_files_are_served_with_no_cache(tmp_path: Path, monkeypatch) -> None:
     from fastapi.testclient import TestClient
 

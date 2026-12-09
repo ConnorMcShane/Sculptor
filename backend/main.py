@@ -81,6 +81,12 @@ class GenerationSettings(BaseModel):
     smoothing_passes: int = Field(default=6, ge=0, le=40)
     # Watertight rebuild grid: 0 = automatic (match resolution, max 768), -1 = off, else explicit.
     solid_grid: Literal[-1, 0, 512, 768, 1024] = 768
+    # Shape stage: steps refine geometry, guidance pulls it toward the input image.
+    shape_steps: int = Field(default=12, ge=4, le=40)
+    shape_guidance: float = Field(default=7.5, ge=0.0, le=20.0)
+    # Texture stage: steps refine colour, guidance adds image colour strength.
+    texture_steps: int = Field(default=12, ge=4, le=40)
+    texture_guidance: float = Field(default=1.0, ge=0.0, le=10.0)
 
 
 def _now() -> str:
@@ -99,6 +105,21 @@ def _mesh_flags(settings: dict[str, Any]) -> list[str]:
         flags.extend(["--solid-grid", "0"])
     elif solid_grid:
         flags.extend(["--solid-grid", str(solid_grid)])
+    return flags
+
+
+def _sampler_flags(settings: dict[str, Any], *, texture_only: bool = False) -> list[str]:
+    # Only pass a flag when the job recorded it, so older jobs use the engine defaults.
+    flags: list[str] = []
+    if not texture_only:
+        if "shape_steps" in settings:
+            flags.extend(["--shape-steps", str(settings["shape_steps"])])
+        if "shape_guidance" in settings:
+            flags.extend(["--shape-guidance", str(settings["shape_guidance"])])
+    if "texture_steps" in settings:
+        flags.extend(["--texture-steps", str(settings["texture_steps"])])
+    if "texture_guidance" in settings:
+        flags.extend(["--texture-guidance", str(settings["texture_guidance"])])
     return flags
 
 
@@ -275,6 +296,7 @@ class JobManager:
         if settings["keep_largest"]:
             command.append("--keep-largest")
         command.extend(_mesh_flags(settings))
+        command.extend(_sampler_flags(settings))
         if settings["save_checkpoints"]:
             command.extend(["--save-checkpoints", str(job_dir / "checkpoints")])
         return command
@@ -376,6 +398,7 @@ class JobManager:
         if settings["keep_largest"]:
             command.append("--keep-largest")
         command.extend(_mesh_flags(settings))
+        command.extend(_sampler_flags(settings, texture_only=True))
         self._execute_resume(job, command)
 
     def _execute_resume(self, job: dict[str, Any], command: list[str]) -> None:

@@ -50,6 +50,10 @@ const defaultSettings: GenerationSettings = {
   save_checkpoints: true,
   smoothing_passes: 6,
   solid_grid: 768,
+  shape_steps: 12,
+  shape_guidance: 7.5,
+  texture_steps: 12,
+  texture_guidance: 1.0,
 }
 
 function formatBytes(bytes: number) {
@@ -1006,6 +1010,78 @@ function SettingsPanel({
           onChange={(event) => {
             const value = Math.min(40, Math.max(0, Math.round(Number(event.target.value) || 0)))
             updateSetting('smoothing_passes', value)
+          }}
+        />
+        <label className="field-label" htmlFor="shape-steps">
+          Shape steps{' '}
+          <span title="Denoising steps used to build the 3D shape. More steps give finer, more settled geometry but take longer. Past about 20 the gain is usually small.">
+            ⓘ
+          </span>
+        </label>
+        <input
+          id="shape-steps"
+          type="number"
+          min="4"
+          max="40"
+          step="1"
+          value={settings.shape_steps}
+          onChange={(event) => {
+            const value = Math.min(40, Math.max(4, Math.round(Number(event.target.value) || 4)))
+            updateSetting('shape_steps', value)
+          }}
+        />
+        <label className="field-label" htmlFor="shape-guidance">
+          Shape guidance{' '}
+          <span title="How strongly the shape is pulled toward your input image. Higher keeps closer to the photo's silhouette and features, such as a face, but can add bumps or noise. Lower gives a smoother, more generic form.">
+            ⓘ
+          </span>
+        </label>
+        <input
+          id="shape-guidance"
+          type="number"
+          min="0"
+          max="20"
+          step="0.5"
+          value={settings.shape_guidance}
+          onChange={(event) => {
+            const value = Math.min(20, Math.max(0, Number(event.target.value) || 0))
+            updateSetting('shape_guidance', value)
+          }}
+        />
+        <label className="field-label" htmlFor="texture-steps">
+          Texture steps{' '}
+          <span title="Denoising steps used to paint the colour onto the model. More steps give cleaner, more even colour but take longer. Texture has no effect on the printed shape.">
+            ⓘ
+          </span>
+        </label>
+        <input
+          id="texture-steps"
+          type="number"
+          min="4"
+          max="40"
+          step="1"
+          value={settings.texture_steps}
+          onChange={(event) => {
+            const value = Math.min(40, Math.max(4, Math.round(Number(event.target.value) || 4)))
+            updateSetting('texture_steps', value)
+          }}
+        />
+        <label className="field-label" htmlFor="texture-guidance">
+          Texture guidance{' '}
+          <span title="How strongly the colour follows your input image. 1 is no extra guidance. Higher copies the photo's colours more closely but can oversaturate. Texture does not change the shape.">
+            ⓘ
+          </span>
+        </label>
+        <input
+          id="texture-guidance"
+          type="number"
+          min="0"
+          max="10"
+          step="0.5"
+          value={settings.texture_guidance}
+          onChange={(event) => {
+            const value = Math.min(10, Math.max(0, Number(event.target.value) || 0))
+            updateSetting('texture_guidance', value)
           }}
         />
         <Toggle

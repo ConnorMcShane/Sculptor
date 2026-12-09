@@ -50,6 +50,10 @@ export type GenerationSettings = {
   save_checkpoints: boolean
   smoothing_passes: number
   solid_grid: -1 | 0 | 512 | 768 | 1024
+  shape_steps: number
+  shape_guidance: number
+  texture_steps: number
+  texture_guidance: number
 }
 
 export type GenerationJob = {
