@@ -80,17 +80,19 @@ function errorText(error: unknown) {
 
 type Theme = 'dark' | 'light'
 
+// Light (Paper) is the default. The key is new so browsers that saved an earlier
+// system-based choice also start in Paper; the toggle still switches to dark.
+const THEME_KEY = 'sculptor-theme'
+
 function initialTheme(): Theme {
-  const stored = localStorage.getItem('pixal3d-theme')
-  if (stored === 'dark' || stored === 'light') return stored
-  return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+  return localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light'
 }
 
 function App() {
   const [theme, setTheme] = useState<Theme>(initialTheme)
   useEffect(() => {
     document.documentElement.dataset.theme = theme
-    localStorage.setItem('pixal3d-theme', theme)
+    localStorage.setItem(THEME_KEY, theme)
   }, [theme])
 
   const [setup, setSetup] = useState<SetupStatus | null>(null)
