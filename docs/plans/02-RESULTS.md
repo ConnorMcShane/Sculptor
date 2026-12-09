@@ -11,8 +11,9 @@ Images and meshes from it are local only and are not committed.
 | 4 alignment | done, passes | Rotation 4.09 deg (limit 5). Median error 1.99 vox at start, 1.68 after ICP (limit 4). Scale 0.258, from the cameras. |
 | 5 merge | done, reworked | Depth-solid merge (see below). Sub-grid 315x277x263, 1.5 M voxels weighted over 0.5, volume change +0.22%. |
 | 6 pipeline | done | resume --detail --reuse-texture: 352 s, peak 15.3 GB. Detail colour on 11,369 texels, matched to the full model. |
-| 7 backend endpoint | not started | |
-| 8 frontend | not started | |
+| 7 backend endpoint | done | POST /api/jobs/{id}/detail runs prepare, refine and merge in turn. A failure or cancel leaves the model unchanged and the job completed with an error. 10 backend tests. |
+| 8 frontend | done | Refine a region button on the source card opens the cropper in select mode. The viewer URL carries model_version, so a re-baked model reloads. 4 new Vitest tests. |
+| 9 docs | done | README section "Refining a region". |
 
 ## What changed from the plan, and why
 
@@ -34,6 +35,9 @@ Images and meshes from it are local only and are not committed.
 - **Premultiplied warp.** PIL's RGBA transform spreads colour past the alpha edge, so the warp runs on
   premultiplied RGB.
 
+- **One refine run.** `--raw-mesh-out` with `--save-checkpoints` saves the raw mesh, generates the texture voxels
+  and stops before the bake, so no separate shape-only pass is needed.
+
 ## Settings that worked best
 
 | Setting | Value |
@@ -52,7 +56,18 @@ The merged face has a clear smile, eyes and cheek shape; the full-image-only fac
 visible geometric seam. With colour matching the face tone blends into the neck and forehead. A thin darker line
 remains along the jaw.
 
+## End-to-end run in the app
+
+The angel (job 0033fbde), face box (390,130,590,330), started from the API on the restarted server.
+
+- Total 21.4 min: prepare under 1 s, refine 16.0 min, merge and re-bake 5.4 min.
+- Render fov 7.6 deg, view turned 16.4 deg. Alignment: rotation 6.5 deg (over the 5 deg target, under the 10 deg
+  limit), median error 3.19 vox at start and 2.39 after ICP, scale 0.18. Volume change -0.91%.
+- The job ended completed, model_version changed and model_before_detail.glb was kept.
+- Visually: the eyes, which were black blobs before, are now defined, and the nose, lips and jaw are sharper. The textured face shows a faint
+  lighter patch at the box edges.
+
 ## Not done
 
-- Detail resolution 1024 and other shape steps or guidance (memory allows one heavy run at a time).
-- Steps 7 and 8, and the end-to-end app run.
+- Detail resolution 1024 and other shape steps or guidance (memory allows one heavy run at a time). The endpoint
+  accepts resolution 1024 but the UI uses 512.

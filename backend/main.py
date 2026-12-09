@@ -91,6 +91,18 @@ class GenerationSettings(BaseModel):
     texture_guidance: float = Field(default=1.0, ge=0.0, le=10.0)
 
 
+class DetailRequest(BaseModel):
+    box: tuple[float, float, float, float]
+    resolution: Literal[512, 1024] = 512
+
+
+DEFAULT_FOV_RAD = 0.8575560450553894  # Pixal3D's default front camera (49.1 deg)
+MIN_DETAIL_SIDE = 32
+MAX_DETAIL_AREA_SHARE = 0.8
+DETAIL_PHASES = ("Preparing region", "Refining region", "Merging region")
+PHASE_MARKER = "=== Region phase: "
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -168,7 +180,9 @@ def _process_matches(job: dict[str, Any]) -> bool:
         command = " ".join(psutil.Process(pid).cmdline())
     except (psutil.Error, OSError):
         return False
-    is_pixal_command = "generate_pixal3d.py" in command or "resume_pixal3d.py" in command
+    is_pixal_command = any(name in command for name in (
+        "generate_pixal3d.py", "resume_pixal3d.py", "sculptor_ext.detail_input",
+    ))
     return is_pixal_command and job["id"] in command
 
 
@@ -229,6 +243,8 @@ class JobManager:
                 job["stage"] = "Recovered running process"
             elif (JOBS_ROOT / job["id"] / "model.glb").is_file():
                 job.update(status="completed", stage="Complete", finished_at=_now())
+                if job.get("phase"):
+                    job.update(phase=None, error="Region refinement was interrupted; the previous model is unchanged.")
             else:
                 job.update(status="failed", stage="Interrupted", finished_at=_now())
                 job["error"] = "The process ended before writing a model. Review the saved log."
@@ -240,10 +256,15 @@ class JobManager:
         with self.lock:
             for job in self.jobs.values():
                 if job.get("status") == "running":
-                    if _process_matches(job):
+                    # A refinement is between commands for a moment; it is still active.
+                    if _process_matches(job) or (job.get("phase") and job["id"] in self.processes):
                         return job
-                    job.update(status="failed", stage="Interrupted", finished_at=_now())
-                    job["error"] = "The inference process is no longer running."
+                    if job.get("phase") and (JOBS_ROOT / job["id"] / "model.glb").is_file():
+                        job.update(status="completed", stage="Complete", phase=None, finished_at=_now(),
+                                   error="Region refinement was interrupted; the previous model is unchanged.")
+                    else:
+                        job.update(status="failed", stage="Interrupted", finished_at=_now())
+                        job["error"] = "The inference process is no longer running."
                     self.save()
             return None
 
@@ -383,6 +404,119 @@ class JobManager:
     def _execute_resume(self, job: dict[str, Any], command: list[str]) -> None:
         self._execute(job, command, action="resume", fallback="Resume failed.")
 
+    def refine(self, job_id: str, request: DetailRequest) -> dict[str, Any]:
+        """Start a detail-region refinement: rebuild the box on its own and merge it in."""
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise HTTPException(404, "Generation not found.")
+            job_dir = JOBS_ROOT / job_id
+            if job.get("status") != "completed" or not (job_dir / "model.glb").is_file():
+                raise HTTPException(409, "Refine a region only on a completed generation.")
+            if not (job_dir / "checkpoints" / "shape_latent.npz").is_file():
+                raise HTTPException(409, "This generation has no saved checkpoints to refine from.")
+            if self.active_job():
+                raise HTTPException(409, "A generation is already running.")
+            _validate_box(request.box, job.get("image") or {})
+            if psutil.virtual_memory().available < MIN_AVAILABLE_MEMORY_BYTES:
+                raise HTTPException(503, "Free at least 5 GB of memory before refining a region.")
+            job.update(status="running", stage=DETAIL_PHASES[0], phase=DETAIL_PHASES[0], error=None,
+                       started_at=time.time(), finished_at=None, duration_seconds=None, pid=None,
+                       detail=request.model_dump())
+            self.save()
+        thread = threading.Thread(target=self._run_detail, args=(job_id,), daemon=True)
+        thread.start()
+        return self.public(job)
+
+    def _detail_commands(self, job: dict[str, Any]) -> list[tuple[str, list[str]]]:
+        settings = job["settings"]
+        job_dir = JOBS_ROOT / job["id"]
+        detail_dir = job_dir / "detail"
+        python = str(INFERENCE_PYTHON)
+        box = [f"{value:g}" for value in job["detail"]["box"]]
+        try:
+            fov = float(json.loads((job_dir / "checkpoints" / "camera.json").read_text())["camera_angle_x"])
+        except (OSError, ValueError, KeyError, TypeError):
+            fov = DEFAULT_FOV_RAD
+        prepare = [python, "-m", "sculptor_ext.detail_input",
+                   "--job-dir", str(job_dir), "--box", *box, "--out", str(detail_dir)]
+        # The detail image is already cut out, so no background removal. The
+        # network is told the full image's fov (see detail_input.build_detail).
+        refine = [python, "generate_pixal3d.py",
+                  "--image", str(detail_dir / "detail_input.png"), "--no-rembg",
+                  "--output", str(detail_dir / "unused.glb"),
+                  "--resolution", str(job["detail"]["resolution"]),
+                  "--fov", repr(fov), "--seed", str(settings["seed"]),
+                  *_sampler_flags(settings),
+                  "--raw-mesh-out", str(detail_dir / "raw_mesh.npz"),
+                  "--save-checkpoints", str(detail_dir / "ckpt")]
+        original = next(job_dir.glob("original.*"), job_dir / "original.png")
+        merge = [python, "resume_pixal3d.py", "--image", str(original),
+                 "--ckpt", str(job_dir / "checkpoints"), "--output", str(job_dir / "model.glb"),
+                 "--texture-size", str(settings["texture_size"]),
+                 "--target-faces", str(settings["target_faces"]), "--seed", str(settings["seed"])]
+        if not settings["remove_background"]:
+            merge.append("--no-rembg")
+        if settings["keep_largest"]:
+            merge.append("--keep-largest")
+        # The merge works on the watertight rebuild, so it needs one even when
+        # the job turned it off.
+        solid_grid = settings.get("solid_grid") or 0
+        merge.extend(_mesh_flags({**settings, "solid_grid": solid_grid if solid_grid > 0 else 768}))
+        merge.extend(["--detail", str(detail_dir), "--reuse-texture"])
+        return list(zip(DETAIL_PHASES, (prepare, refine, merge)))
+
+    def _run_detail(self, job_id: str) -> None:
+        job = self.jobs[job_id]
+        detail_dir = JOBS_ROOT / job_id / "detail"
+        log_path = _log_path(job_id)
+        error = None
+        try:
+            # A new region replaces the last one: the merge always starts again
+            # from the full model's checkpoints.
+            shutil.rmtree(detail_dir, ignore_errors=True)
+            for phase, command in self._detail_commands(job):
+                with self.lock:
+                    if job["status"] == "cancelled":
+                        break
+                    job.update(stage=phase, phase=phase)
+                    self.save()
+                with log_path.open("ab") as log:
+                    log.write(f"\n{PHASE_MARKER}{phase} ({_now()}) ===\n".encode())
+                if self._spawn(job, command) != 0 and job["status"] != "cancelled":
+                    lines = _tail(log_path)
+                    detail = next((line.strip() for line in reversed(lines) if line.strip()),
+                                  f"{phase} failed.")
+                    error = f"Region refinement failed; the previous model is unchanged. {_actionable_error(detail, lines)}"
+                    break
+        except Exception as exc:
+            error = f"Could not refine the region: {exc}"
+        with self.lock:
+            self.processes.pop(job_id, None)
+            if job["status"] == "cancelled":
+                error = "Region refinement was cancelled; the previous model is unchanged."
+            # The model on disk is still valid after a failure or cancel: the
+            # merge writes it only when it succeeds.
+            job.update(status="completed", stage="Complete", error=error, phase=None,
+                       finished_at=_now(), duration_seconds=round(time.time() - job["started_at"], 1))
+            self.save()
+
+    def _spawn(self, job: dict[str, Any], command: list[str], start_stage: str | None = None) -> int:
+        """Run one engine command for a job, recording its pid, and return its exit code."""
+        job_id = job["id"]
+        with _log_path(job_id).open("ab") as log:
+            process = subprocess.Popen(
+                command, cwd=ENGINE_ROOT, env=_engine_env(), stdout=log,
+                stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            with self.lock:
+                self.processes[job_id] = process
+                job["pid"] = process.pid
+                if start_stage:
+                    job["stage"] = start_stage
+                self.save()
+            return process.wait()
+
     def _execute(
         self,
         job: dict[str, Any],
@@ -398,21 +532,9 @@ class JobManager:
         message used when the log has no lines to report.
         """
         job_id = job["id"]
-        env = _engine_env()
         log_path = _log_path(job_id)
         try:
-            with log_path.open("ab") as log:
-                process = subprocess.Popen(
-                    command, cwd=ENGINE_ROOT, env=env, stdout=log,
-                    stderr=subprocess.STDOUT, start_new_session=True,
-                )
-                with self.lock:
-                    self.processes[job_id] = process
-                    job["pid"] = process.pid
-                    if start_stage:
-                        job["stage"] = start_stage
-                    self.save()
-                return_code = process.wait()
+            return_code = self._spawn(job, command, start_stage)
             with self.lock:
                 self.processes.pop(job_id, None)
                 job["finished_at"] = _now()
@@ -447,10 +569,20 @@ class JobManager:
                 process_memory = psutil.Process(pid).memory_info().rss
             except psutil.Error:
                 pass
+        stage = job.get("stage")
+        if job.get("status") == "running":
+            stage = _stage_from_logs(lines)
+            if job.get("phase"):
+                # Read stages only from this phase's own output.
+                start = max((i for i, line in enumerate(lines) if PHASE_MARKER in line), default=len(lines))
+                stage = _stage_from_logs(lines[start + 1:])
+                # A refinement runs three commands; name the phase, then the step within it.
+                stage = job["phase"] if stage == "Starting inference" else f"{job['phase']}: {stage}"
+        model_path = directory / "model.glb"
         return {
             "id": job_id,
             "status": job.get("status"),
-            "stage": _stage_from_logs(lines) if job.get("status") == "running" else job.get("stage"),
+            "stage": stage,
             "created_at": job.get("created_at"),
             "duration_seconds": elapsed,
             "original_name": job.get("original_name"),
@@ -459,7 +591,11 @@ class JobManager:
             "error": job.get("error"),
             "logs": lines,
             "memory_bytes": process_memory,
-            "has_model": (directory / "model.glb").is_file(),
+            "has_model": model_path.is_file(),
+            # Changes whenever model.glb is rewritten, so the viewer can bust its cache.
+            "model_version": model_path.stat().st_mtime_ns if model_path.is_file() else None,
+            "has_previous_model": (directory / "model_before_detail.glb").is_file(),
+            "detail": job.get("detail"),
             "can_resume": job.get("status") in {"failed", "cancelled"} and
                           (directory / "checkpoints" / "shape_latent.npz").is_file(),
         }
@@ -468,6 +604,19 @@ class JobManager:
         with self.lock:
             values = list(self.jobs.values())
         return [self.public(job) for job in sorted(values, key=lambda item: item.get("created_at", ""), reverse=True)]
+
+
+def _validate_box(box: tuple[float, float, float, float], image: dict[str, Any]) -> None:
+    x0, y0, x1, y1 = box
+    width, height = image.get("width"), image.get("height")
+    if not width or not height:
+        raise HTTPException(422, "The original image size is unknown, so the region cannot be checked.")
+    if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+        raise HTTPException(422, "The region must lie inside the original image.")
+    if x1 - x0 < MIN_DETAIL_SIDE or y1 - y0 < MIN_DETAIL_SIDE:
+        raise HTTPException(422, f"Make the region at least {MIN_DETAIL_SIDE} pixels on each side.")
+    if (x1 - x0) * (y1 - y0) > MAX_DETAIL_AREA_SHARE * width * height:
+        raise HTTPException(422, "Choose a smaller region: at most 80% of the image.")
 
 
 def _actionable_error(detail: str, lines: list[str]) -> str:
@@ -516,6 +665,12 @@ def cancel_job(job_id: str) -> dict[str, Any]:
 def resume_job(job_id: str) -> dict[str, Any]:
     _job_dir(job_id)
     return manager.resume(job_id)
+
+
+@app.post("/api/jobs/{job_id}/detail")
+def refine_region(job_id: str, request: DetailRequest) -> dict[str, Any]:
+    _job_dir(job_id)
+    return manager.refine(job_id, request)
 
 
 @app.get("/api/jobs/{job_id}/download")

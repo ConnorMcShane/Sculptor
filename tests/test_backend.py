@@ -257,3 +257,190 @@ def test_inspect_setup_reports_moge_weights(tmp_path: Path) -> None:
     result = main.inspect_setup(home=tmp_path, engine_root=tmp_path, inference_python=missing_python,
                                 disk_path=tmp_path)
     assert result["models"]["moge_available"] is True
+
+
+# --- Region refinement (Plan 2, Step 7) ---
+
+DETAIL_JOB = "00000000-0000-0000-0000-0000000000d1"
+
+
+class _RecordingPopen:
+    """Fake engine process: records argv, returns codes in order, can block until released."""
+
+    def __init__(self, codes, gate=None):
+        self.calls: list[list[str]] = []
+        self.codes = list(codes)
+        self.gate = gate
+
+    def __call__(self, command, **kwargs):
+        self.calls.append(list(command))
+        code = self.codes.pop(0) if self.codes else 0
+        gate = self.gate
+        return SimpleNamespace(pid=5000 + len(self.calls), wait=lambda: (gate.wait(5) if gate else None, code)[1])
+
+
+class _InlineThread:
+    def __init__(self, target, args=(), daemon=None):
+        self.target, self.args = target, args
+
+    def start(self):
+        self.target(*self.args)
+
+
+def _detail_manager(tmp_path: Path, monkeypatch, popen, *, status="completed", inline=True):
+    import json as _json
+
+    monkeypatch.setattr(main, "JOBS_ROOT", tmp_path)
+    monkeypatch.setattr(main, "REGISTRY_PATH", tmp_path / "jobs.json")
+    monkeypatch.setattr(main, "INFERENCE_PYTHON", Path("/py"))
+    monkeypatch.setattr(main.subprocess, "Popen", popen)
+    monkeypatch.setattr(main.psutil, "virtual_memory", lambda: SimpleNamespace(available=10**11, total=10**11))
+    if inline:
+        monkeypatch.setattr(main.threading, "Thread", _InlineThread)
+    job_dir = tmp_path / DETAIL_JOB
+    (job_dir / "checkpoints").mkdir(parents=True)
+    (job_dir / "checkpoints" / "shape_latent.npz").write_bytes(b"latent")
+    (job_dir / "checkpoints" / "camera.json").write_text(_json.dumps({"camera_angle_x": 0.5}))
+    (job_dir / "original.jpg").write_bytes(b"jpg")
+    (job_dir / "model.glb").write_bytes(b"glTF-original")
+    manager = main.JobManager()
+    manager.jobs[DETAIL_JOB] = {
+        "id": DETAIL_JOB, "status": status, "stage": "Complete", "started_at": 0, "error": None,
+        "image": {"width": 1000, "height": 800},
+        "settings": main.GenerationSettings(solid_grid=768, shape_steps=14).model_dump(),
+    }
+    return manager, job_dir
+
+
+def test_refine_runs_three_commands_in_order(tmp_path: Path, monkeypatch) -> None:
+    popen = _RecordingPopen([0, 0, 0])
+    manager, job_dir = _detail_manager(tmp_path, monkeypatch, popen)
+
+    manager.refine(DETAIL_JOB, main.DetailRequest(box=(100, 120, 300, 340)))
+
+    prepare, refine, merge = popen.calls
+    detail_dir = str(job_dir / "detail")
+    assert prepare == ["/py", "-m", "sculptor_ext.detail_input", "--job-dir", str(job_dir),
+                       "--box", "100", "120", "300", "340", "--out", detail_dir]
+    assert refine[1] == "generate_pixal3d.py"
+    assert refine[refine.index("--image") + 1] == f"{detail_dir}/detail_input.png"
+    assert "--no-rembg" in refine
+    assert refine[refine.index("--resolution") + 1] == "512"
+    assert refine[refine.index("--fov") + 1] == "0.5"
+    assert refine[refine.index("--shape-steps") + 1] == "14"
+    assert refine[refine.index("--raw-mesh-out") + 1] == f"{detail_dir}/raw_mesh.npz"
+    assert refine[refine.index("--save-checkpoints") + 1] == f"{detail_dir}/ckpt"
+    assert merge[1] == "resume_pixal3d.py"
+    assert merge[merge.index("--image") + 1] == str(job_dir / "original.jpg")
+    assert merge[merge.index("--detail") + 1] == detail_dir
+    assert "--reuse-texture" in merge
+    assert merge[merge.index("--solid-grid") + 1] == "768"
+    job = manager.jobs[DETAIL_JOB]
+    assert (job["status"], job["error"], job["phase"]) == ("completed", None, None)
+    assert job["detail"] == {"box": (100, 120, 300, 340), "resolution": 512}
+
+
+def test_refine_forces_a_solid_grid_when_the_job_turned_it_off(tmp_path: Path, monkeypatch) -> None:
+    popen = _RecordingPopen([0, 0, 0])
+    manager, _ = _detail_manager(tmp_path, monkeypatch, popen)
+    manager.jobs[DETAIL_JOB]["settings"]["solid_grid"] = -1
+    manager.refine(DETAIL_JOB, main.DetailRequest(box=(100, 120, 300, 340), resolution=1024))
+    merge = popen.calls[2]
+    assert merge[merge.index("--solid-grid") + 1] == "768"
+    assert popen.calls[1][popen.calls[1].index("--resolution") + 1] == "1024"
+
+
+def test_refine_failure_stops_and_keeps_the_model(tmp_path: Path, monkeypatch) -> None:
+    popen = _RecordingPopen([0, 1, 0])
+    manager, job_dir = _detail_manager(tmp_path, monkeypatch, popen)
+
+    manager.refine(DETAIL_JOB, main.DetailRequest(box=(100, 120, 300, 340)))
+
+    assert len(popen.calls) == 2
+    job = manager.jobs[DETAIL_JOB]
+    assert job["status"] == "completed"
+    assert "previous model is unchanged" in job["error"]
+    assert (job_dir / "model.glb").read_bytes() == b"glTF-original"
+
+
+@pytest.mark.parametrize("box, code", [
+    ((900, 700, 1100, 900), 422),   # outside the image
+    ((100, 100, 120, 300), 422),    # narrower than 32 px
+    ((0, 0, 1000, 700), 422),       # 87.5% of the image
+])
+def test_refine_rejects_bad_boxes(tmp_path: Path, monkeypatch, box, code) -> None:
+    popen = _RecordingPopen([])
+    manager, _ = _detail_manager(tmp_path, monkeypatch, popen)
+    with pytest.raises(HTTPException) as error:
+        manager.refine(DETAIL_JOB, main.DetailRequest(box=box))
+    assert error.value.status_code == code
+    assert popen.calls == []
+
+
+def test_refine_rejects_running_job_and_busy_engine(tmp_path: Path, monkeypatch) -> None:
+    popen = _RecordingPopen([])
+    manager, _ = _detail_manager(tmp_path, monkeypatch, popen, status="running")
+    with pytest.raises(HTTPException) as error:
+        manager.refine(DETAIL_JOB, main.DetailRequest(box=(100, 120, 300, 340)))
+    assert error.value.status_code == 409
+
+    manager.jobs[DETAIL_JOB]["status"] = "completed"
+    monkeypatch.setattr(manager, "active_job", lambda: {"id": "other"})
+    with pytest.raises(HTTPException) as error:
+        manager.refine(DETAIL_JOB, main.DetailRequest(box=(100, 120, 300, 340)))
+    assert error.value.status_code == 409
+
+
+def test_refine_can_be_cancelled(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    import time
+
+    gate = threading.Event()
+    popen = _RecordingPopen([0, 0, 0], gate=gate)
+    manager, job_dir = _detail_manager(tmp_path, monkeypatch, popen, inline=False)
+    killed = []
+    monkeypatch.setattr(main.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(main, "_process_matches", lambda job: True)
+
+    manager.refine(DETAIL_JOB, main.DetailRequest(box=(100, 120, 300, 340)))
+    for _ in range(100):
+        if popen.calls:
+            break
+        time.sleep(0.01)
+    manager.cancel(DETAIL_JOB)
+    gate.set()
+    for _ in range(200):
+        if manager.jobs[DETAIL_JOB]["status"] != "cancelled":
+            break
+        time.sleep(0.01)
+
+    assert killed == [(5001, main.signal.SIGTERM)]
+    assert len(popen.calls) == 1
+    job = manager.jobs[DETAIL_JOB]
+    assert job["status"] == "completed"
+    assert "cancelled" in job["error"]
+    assert (job_dir / "model.glb").read_bytes() == b"glTF-original"
+
+
+def test_model_version_changes_when_the_model_is_rewritten(tmp_path: Path, monkeypatch) -> None:
+    manager, job_dir = _detail_manager(tmp_path, monkeypatch, _RecordingPopen([]))
+    before = manager.public(manager.jobs[DETAIL_JOB])["model_version"]
+    stat = (job_dir / "model.glb").stat()
+    os.utime(job_dir / "model.glb", ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+    after = manager.public(manager.jobs[DETAIL_JOB])["model_version"]
+    assert before is not None and after != before
+
+
+def test_stage_names_the_refinement_phase(tmp_path: Path, monkeypatch) -> None:
+    manager, job_dir = _detail_manager(tmp_path, monkeypatch, _RecordingPopen([]))
+    job = manager.jobs[DETAIL_JOB]
+    job.update(status="running", phase="Refining region")
+    (job_dir / "generation.log").write_text(
+        "=== Stage 6: Texture Bake ===\nSaved: model.glb\n"
+        f"{main.PHASE_MARKER}Refining region (now) ===\n=== Stage 2a: shape ===\n"
+    )
+    assert manager.public(job)["stage"] == "Refining region: Generating low-resolution shape"
+    (job_dir / "generation.log").write_text(f"Saved: x\n{main.PHASE_MARKER}Refining region (now) ===\n")
+    assert manager.public(job)["stage"] == "Refining region"
+    (job_dir / "generation.log").write_text("Saved: x\n")
+    assert manager.public(job)["stage"] == "Refining region"

@@ -114,15 +114,17 @@ index 28c1246..8392365 100644
          vertices, faces = cleanup_mesh(vertices, faces, keep_largest=keep_largest)
          log(f"  Cleanup pass 2: {time.perf_counter()-t0:.1f}s", flush=True)
 diff --git a/generate_pixal3d.py b/generate_pixal3d.py
-index 16e5d5f..0db62a0 100644
+index 16e5d5f..18aa806 100644
 --- a/generate_pixal3d.py
 +++ b/generate_pixal3d.py
-@@ -288,11 +288,25 @@ def main():
+@@ -288,11 +288,27 @@ def main():
                          help="Resume from checkpoints — redirects to resume_pixal3d.py")
      parser.add_argument("--no-cleanup", action="store_true")
      parser.add_argument("--keep-largest", action="store_true")
 +    parser.add_argument("--raw-mesh-out", metavar="PATH",
-+                        help="Save the raw extracted mesh (vertices, faces) to PATH and stop before cleanup and texture")
++                        help="Save the raw extracted mesh (vertices, faces) to PATH and skip cleanup and baking. "
++                             "With --save-checkpoints the texture voxels are still generated and saved; "
++                             "without it the run stops after the mesh")
 +    parser.add_argument("--solid-grid", type=int, default=None,
 +                        help="Voxel grid for the watertight rebuild (default: resolution capped at 768; 0 disables)")
 +    parser.add_argument("--smoothing-passes", type=int, default=10,
@@ -143,7 +145,7 @@ index 16e5d5f..0db62a0 100644
      args = parser.parse_args()
  
      # Redirect --resume to the dedicated resume script
-@@ -311,6 +325,11 @@ def main():
+@@ -311,6 +327,11 @@ def main():
              cmd.append("--no-cleanup")
          if args.keep_largest:
              cmd.append("--keep-largest")
@@ -155,7 +157,7 @@ index 16e5d5f..0db62a0 100644
          if args.fov > 0:
              cmd.extend(["--fov", str(args.fov)])
          print(f"Resuming via resume_pixal3d.py --ckpt {args.resume}", flush=True)
-@@ -471,8 +490,8 @@ def main():
+@@ -471,8 +492,8 @@ def main():
      from trellmlx.models.pixal3d_flow import Pixal3DSLatFlowModel
      from trellmlx.models.shape_slat_decoder import SLatDecoder
  
@@ -166,29 +168,41 @@ index 16e5d5f..0db62a0 100644
  
      # Extract proj features for shape LR stage (grid=32, image=512, NAF→proj_in=2048)
      # Note: without NAF upsampling, proj_in=1024. The Pixal3D shape models
-@@ -647,13 +666,21 @@ def main():
+@@ -647,16 +668,26 @@ def main():
      )
      print(f"  Extracted: {time.perf_counter()-t0:.1f}s ({len(vertices):,}V {len(faces):,}F)", flush=True)
  
 +    if args.raw_mesh_out:
 +        np.savez(args.raw_mesh_out, vertices=vertices, faces=faces)
 +        print(f"Raw mesh saved: {args.raw_mesh_out}", flush=True)
-+        return
++        if not save_ckpts:
++            return
 +
      # Use the same multi-pass cleanup+simplify as trellis2mlx generate.py
      from generate import _cleanup_and_simplify_mesh
+-    vertices, faces = _cleanup_and_simplify_mesh(
+-        vertices, faces,
+-        target_faces=args.target_faces,
+-        no_cleanup=args.no_cleanup,
+-        keep_largest=args.keep_largest,
+-    )
 +    from sculptor_ext.solid_mesh import resolve_solid_grid
-     vertices, faces = _cleanup_and_simplify_mesh(
-         vertices, faces,
-         target_faces=args.target_faces,
-         no_cleanup=args.no_cleanup,
-         keep_largest=args.keep_largest,
-+        solid_grid=resolve_solid_grid(args.solid_grid, hr_resolution),
-+        smoothing_passes=args.smoothing_passes,
-     )
++    if not args.raw_mesh_out:
++        vertices, faces = _cleanup_and_simplify_mesh(
++            vertices, faces,
++            target_faces=args.target_faces,
++            no_cleanup=args.no_cleanup,
++            keep_largest=args.keep_largest,
++            solid_grid=resolve_solid_grid(args.solid_grid, hr_resolution),
++            smoothing_passes=args.smoothing_passes,
++        )
  
-     if save_ckpts:
-@@ -669,8 +696,8 @@ def main():
+-    if save_ckpts:
++    if save_ckpts and not args.raw_mesh_out:
+         # Save subdivision masks as list of arrays
+         subs_list = [np.array(s) for s in shape_subs] if shape_subs else []
+         save_checkpoint(ckpt_dir, "mesh",
+@@ -669,8 +700,8 @@ def main():
      # === Stage 4: Texture (proj, 1024) ===
      print("\n=== Stage 4: Texture SLat (proj, 1024) ===", flush=True)
  
@@ -199,6 +213,16 @@ index 16e5d5f..0db62a0 100644
  
      # Extract proj features for texture stage
      # Same image_size tradeoff as shape HR
+@@ -788,6 +819,9 @@ def main():
+         save_checkpoint(ckpt_dir, "texture",
+                         tex_out=np.array(tex_out),
+                         tex_coords=np.array(tex_coords))
++    if args.raw_mesh_out:
++        print("Texture voxels saved; skipping the bake for a raw-mesh run.", flush=True)
++        return
+ 
+     # === Stage 6: Texture Bake + GLB Export ===
+     print("\n=== Stage 6: Texture Bake + GLB ===", flush=True)
 diff --git a/resume_pixal3d.py b/resume_pixal3d.py
 index d415f33..3fbc6d2 100644
 --- a/resume_pixal3d.py

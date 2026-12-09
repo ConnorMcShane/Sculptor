@@ -18,6 +18,7 @@ homography. The detail model then relates to the full model by a rotation
 """
 
 import argparse
+import glob
 import json
 import math
 import os
@@ -98,7 +99,10 @@ def detail_to_original_homography(info_core, meta, fov_d, rotation, size):
 
 def build_detail(job_dir, box, out_dir, log=print, network_fov=None):
     """Write detail_input.png and detail.json for the box, and return the info dict."""
-    original_path = os.path.join(job_dir, "original.png")
+    originals = sorted(glob.glob(os.path.join(job_dir, "original.*")))
+    if not originals:
+        raise FileNotFoundError(f"No original image in {job_dir}")
+    original_path = originals[0]
     with open(os.path.join(job_dir, "checkpoints", "camera.json")) as fh:
         camera = json.load(fh)
 

@@ -133,6 +133,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .upload-meta { min-height: 34px; display: flex; align-items: center; gap: 6px; padding: 0 10px; border-top: 1px solid var(--line); color: var(--text-muted); font-size: 10px; }
 .upload-meta svg { color: var(--accent); }
 .field-error { color: var(--danger); }
+.refine-row { display: flex; align-items: center; gap: 9px; padding: 9px 10px; border-top: 1px solid var(--line); color: var(--text-muted); font-size: 10px; }
 .input-tip { display: flex; gap: 8px; margin: 12px 0 16px; color: var(--text-muted); }
 .input-tip svg { flex: 0 0 15px; margin-top: 1px; color: var(--copper); }
 .input-tip p { margin: 0; font-size: 10px; line-height: 1.5; }

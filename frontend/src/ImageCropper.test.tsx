@@ -43,4 +43,37 @@ describe('ImageCropper', () => {
     expect(onCancel).toHaveBeenCalled()
     expect(onApply).not.toHaveBeenCalled()
   })
+
+  it('in select mode returns the dragged box in natural image pixels', () => {
+    const onSelect = vi.fn()
+    render(<ImageCropper mode="select" src="blob:test" fileName="angel.png" onCancel={vi.fn()} onSelect={onSelect} />)
+    loadImage(1000, 500)
+    const stage = screen.getByRole('dialog').querySelector('.crop-stage') as HTMLDivElement
+    // Displayed at half size: 500 px wide on screen for 1000 natural px.
+    stage.getBoundingClientRect = () => ({ width: 500, height: 250, x: 0, y: 0, top: 0, left: 0, right: 500, bottom: 250, toJSON: () => ({}) })
+    stage.setPointerCapture = vi.fn()
+    const box = stage.querySelector('.crop-box') as HTMLDivElement
+
+    // Starts as a centred box a third of the shorter side.
+    expect(screen.getByLabelText('Width')).toHaveValue(167)
+    fireEvent.pointerDown(box, { clientX: 100, clientY: 100, pointerId: 1 })
+    fireEvent.pointerMove(stage, { clientX: 110, clientY: 105, pointerId: 1 })
+    fireEvent.pointerUp(stage, { pointerId: 1 })
+    fireEvent.click(screen.getByRole('button', { name: 'Refine this region' }))
+
+    expect(onSelect).toHaveBeenCalledWith([437, 177, 604, 344])
+  })
+
+  it('in select mode refuses a region over 80% of the image', () => {
+    const onSelect = vi.fn()
+    render(<ImageCropper mode="select" src="blob:test" fileName="angel.png" onCancel={vi.fn()} onSelect={onSelect} />)
+    loadImage(1000, 500)
+    fireEvent.change(screen.getByLabelText('X'), { target: { value: '0' } })
+    fireEvent.change(screen.getByLabelText('Y'), { target: { value: '0' } })
+    fireEvent.change(screen.getByLabelText('Width'), { target: { value: '1000' } })
+    fireEvent.change(screen.getByLabelText('Height'), { target: { value: '500' } })
+
+    expect(screen.getByText(/at most 80% of the image/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Refine this region' })).toBeDisabled()
+  })
 })

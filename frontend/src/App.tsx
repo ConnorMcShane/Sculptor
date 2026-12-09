@@ -82,6 +82,7 @@ function App() {
   const [file, setFile] = useState<File | null>(null)
   const [originalFile, setOriginalFile] = useState<File | null>(null)
   const [isCropping, setIsCropping] = useState(false)
+  const [isSelectingRegion, setIsSelectingRegion] = useState(false)
   const [imageUrl, setImageUrl] = useState<string | null>(null)
   const [imageMetadata, setImageMetadata] = useState<{ width: number; height: number } | null>(null)
   const [imageError, setImageError] = useState<string | null>(null)
@@ -249,6 +250,17 @@ function App() {
   async function resumeGeneration(job: GenerationJob) {
     try {
       const next = await api.resume(job.id)
+      setJobs((current) => current.map((item) => (item.id === next.id ? next : item)))
+    } catch (error) {
+      setActionError(errorText(error))
+    }
+  }
+
+  async function refineRegion(job: GenerationJob, box: [number, number, number, number]) {
+    setIsSelectingRegion(false)
+    setActionError(null)
+    try {
+      const next = await api.refineRegion(job.id, box)
       setJobs((current) => current.map((item) => (item.id === next.id ? next : item)))
     } catch (error) {
       setActionError(errorText(error))
@@ -449,6 +461,8 @@ function App() {
               <UploadPanel
                 sourceJob={selectedJob}
                 onReuse={() => selectedJob && reuseSource(selectedJob)}
+                onRefine={() => setIsSelectingRegion(true)}
+                refineDisabled={Boolean(activeJob)}
                 file={file}
                 imageUrl={imageUrl}
                 imageMetadata={imageMetadata}
@@ -552,7 +566,9 @@ function App() {
                 )}
               </div>
               <div className="viewport">
-                {selectedJob?.has_model ? (
+                {selectedJob?.status === 'running' ? (
+                  <GenerationProgress job={selectedJob} onCancel={cancelGeneration} />
+                ) : selectedJob?.has_model ? (
                   <Suspense
                     fallback={
                       <div className="viewport-empty">
@@ -562,7 +578,7 @@ function App() {
                   >
                     <ModelViewer
                       key={selectedJob.id}
-                      url={`/api/jobs/${selectedJob.id}/download`}
+                      url={`/api/jobs/${selectedJob.id}/download?v=${selectedJob.model_version}`}
                       wireframe={wireframe}
                       background={background}
                       light={light}
@@ -659,6 +675,15 @@ function App() {
               setIsCropping(false)
               void acceptFile(cropped)
             }}
+          />
+        )}
+        {isSelectingRegion && selectedJob && (
+          <ImageCropper
+            mode="select"
+            src={`/api/jobs/${selectedJob.id}/original`}
+            fileName={selectedJob.original_name}
+            onCancel={() => setIsSelectingRegion(false)}
+            onSelect={(box) => void refineRegion(selectedJob, box)}
           />
         )}
         {page === 'settings' && (
