@@ -15,7 +15,7 @@ const incompleteSetup: SetupStatus = {
   },
   models: {
     pixal3d_available: false, pixal3d_missing: ['shape.safetensors'], pixal3d_directory: '/cache/pixal3d',
-    dinov3_available: false, dinov3_directory: '/cache/dino', naf_available: false, naf_path: '/engine/naf.safetensors',
+    dinov3_available: false, dinov3_directory: '/cache/dino', naf_available: false, naf_path: '/engine/naf.safetensors', moge_available: false, moge_directory: '/cache/moge',
     sparse_decoder_available: false, texture_decoder_available: false,
   },
   hugging_face: { cli_available: true, authenticated: true, dinov3_access_url: 'https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m' },
@@ -103,6 +103,7 @@ describe('Sculptor', () => {
     const passes = screen.getByLabelText(/Smoothing passes/)
     expect(passes).toHaveValue(6)
     fireEvent.change(passes, { target: { value: '45' } })
+    fireEvent.blur(passes)
     expect(passes).toHaveValue(40)
   })
 })

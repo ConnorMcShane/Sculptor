@@ -24,6 +24,8 @@ export type SetupStatus = {
     dinov3_directory: string
     naf_available: boolean
     naf_path: string
+  moge_available: boolean
+  moge_directory: string
     sparse_decoder_available: boolean
     texture_decoder_available: boolean
   }
