@@ -1,0 +1,23 @@
+.venv/
+.inference-venv/
+.naf-convert-venv/
+.runtime/
+engine/
+node_modules/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.glb
+*.stl
+*.safetensors
+*.pth
+*.npz
+.env
+.env.*
+!.env.example
+.DS_Store
+
+# Personal scratch images kept out of the repository root
+/*.png

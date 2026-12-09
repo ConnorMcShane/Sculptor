@@ -1,0 +1,129 @@
+export type SetupStatus = {
+  ready: boolean
+  system: {
+    platform: string
+    architecture: string
+    macos: string | null
+    apple_silicon: boolean
+    memory_total_bytes: number
+    memory_available_bytes: number
+  }
+  runtime: {
+    python: string
+    python_available: boolean
+    engine_path: string
+    engine_available: boolean
+    mlx_available: boolean
+    mlx_device: string | null
+  }
+  models: {
+    pixal3d_available: boolean
+    pixal3d_missing: string[]
+    pixal3d_directory: string
+    dinov3_available: boolean
+    dinov3_directory: string
+    naf_available: boolean
+    naf_path: string
+    sparse_decoder_available: boolean
+    texture_decoder_available: boolean
+  }
+  hugging_face: {
+    cli_available: boolean
+    authenticated: boolean
+    dinov3_access_url: string
+  }
+  storage: {
+    free_bytes: number
+    download_required_bytes: number
+  }
+}
+
+export type GenerationSettings = {
+  resolution: 512 | 1024
+  texture_size: 1024 | 2048 | 4096
+  target_faces: number
+  quantize: 0 | 4 | 8
+  seed: number
+  remove_background: boolean
+  estimate_camera: boolean
+  keep_largest: boolean
+  save_checkpoints: boolean
+  smoothing_passes: number
+  solid_grid: -1 | 0 | 512 | 768
+}
+
+export type GenerationJob = {
+  id: string
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  stage: string
+  created_at: string
+  duration_seconds: number | null
+  original_name: string
+  image: { width: number; height: number; size_bytes: number; format: string }
+  settings: GenerationSettings
+  error: string | null
+  logs: string[]
+  memory_bytes: number | null
+  has_model: boolean
+  can_resume: boolean
+}
+
+export type SetupProgress = {
+  status: 'idle' | 'running' | 'complete' | 'failed'
+  kind?: 'runtime' | 'download' | null
+  message?: string | null
+  logs: string[]
+}
+
+export type MeshDiagnostics = {
+  watertight: boolean
+  non_manifold_edges: number
+  components: number
+  bounds_dimensions: number[]
+  triangles: number
+  printable: false
+  warning: string
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`/api${path}`, init)
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { detail?: unknown } | null
+    const detail = body?.detail
+    const message = typeof detail === 'string'
+      ? detail
+      : detail && typeof detail === 'object' && 'message' in detail
+        ? String(detail.message)
+        : response.statusText
+    throw new Error(message || `Request failed (${response.status})`)
+  }
+  return response.json() as Promise<T>
+}
+
+export const api = {
+  status: () => request<SetupStatus>('/status'),
+  jobs: () => request<GenerationJob[]>('/jobs'),
+  job: (id: string) => request<GenerationJob>(`/jobs/${id}`),
+  setupProgress: () => request<SetupProgress>('/setup/progress'),
+  installRuntime: () => request<SetupProgress>('/setup/runtime', { method: 'POST' }),
+  downloadModels: () => request<SetupProgress>('/setup/download', { method: 'POST' }),
+  validateImage: (file: File) => {
+    const form = new FormData()
+    form.append('image', file)
+    return request<{ filename: string; width: number; height: number; format: string; size_bytes: number }>(
+      '/validate-image', { method: 'POST', body: form },
+    )
+  },
+  generate: (file: File, settings: GenerationSettings) => {
+    const form = new FormData()
+    form.append('image', file)
+    form.append('settings', JSON.stringify(settings))
+    return request<GenerationJob>('/jobs', { method: 'POST', body: form })
+  },
+  cancel: (id: string) => request<GenerationJob>(`/jobs/${id}/cancel`, { method: 'POST' }),
+  resume: (id: string) => request<GenerationJob>(`/jobs/${id}/resume`, { method: 'POST' }),
+  remove: (id: string) => request<{ deleted: boolean }>(`/jobs/${id}`, { method: 'DELETE' }),
+  convertStl: (id: string) => request<{ download_url: string; diagnostics: MeshDiagnostics }>(
+    `/jobs/${id}/stl`, { method: 'POST' },
+  ),
+}

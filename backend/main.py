@@ -1,0 +1,839 @@
+from __future__ import annotations
+
+import os
+import platform
+import signal
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+import zipfile
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import psutil
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, ValidationError
+from PIL import Image, UnidentifiedImageError
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DATA_ROOT = Path(os.environ.get(
+    "PIXAL3D_STUDIO_HOME",
+    Path.home() / "Library" / "Application Support" / "Pixal3D Studio",
+)).expanduser()
+ENGINE_ROOT = Path(os.environ.get(
+    "PIXAL3D_ENGINE_ROOT", PROJECT_ROOT / "engine" / "pixal3d-mlx",
+)).expanduser()
+INFERENCE_PYTHON = Path(os.environ.get(
+    "PIXAL3D_PYTHON", PROJECT_ROOT / ".inference-venv" / "bin" / "python",
+)).expanduser()
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+MIN_GENERATION_DISK_BYTES = 2_000_000_000
+MIN_AVAILABLE_MEMORY_BYTES = 5_000_000_000
+ALLOWED_FORMATS = {"PNG", "JPEG", "WEBP"}
+PIXAL3D_REVISION = "0b31f9160aa400719af409098bff7936a932f726"
+PIXAL3D_FILES = (
+    "ss_flow_img_dit_1_3B_64_bf16.safetensors",
+    "slat_flow_img2shape_dit_1_3B_512_bf16.safetensors",
+    "shape_dec_next_dc_f16c32_fp16.safetensors",
+    "slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors",
+    "slat_flow_imgshape2tex_dit_1_3B_1024_bf16.safetensors",
+)
+SS_DECODER = "ss_dec_conv3d_16l8_fp16.safetensors"
+TEX_DECODER = "tex_dec_next_dc_f16c32_fp16.safetensors"
+TRELLIS_LARGE_REVISION = "25e0d31ffbebe4b5a97464dd851910efc3002d96"
+TRELLIS_4B_REVISION = "af44b45f2e35a493886929c6d786e563ec68364d"
+DINOV3_REPO = "facebook/dinov3-vitl16-pretrain-lvd1689m"
+JOBS_ROOT = DATA_ROOT / "generations"
+REGISTRY_PATH = DATA_ROOT / "jobs.json"
+SETUP_LOG = DATA_ROOT / "setup.log"
+SETUP_STATE_PATH = DATA_ROOT / "setup-state.json"
+SETUP_LOCK = threading.Lock()
+SETUP_PROCESS: subprocess.Popen[bytes] | None = None
+
+app = FastAPI(title="Pixal3D Studio", docs_url=None, redoc_url=None)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type"],
+)
+
+
+class GenerationSettings(BaseModel):
+    resolution: Literal[512, 1024] = 1024
+    texture_size: Literal[1024, 2048, 4096] = 1024
+    target_faces: int = Field(default=500_000, ge=10_000, le=1_000_000)
+    quantize: Literal[0, 4, 8] = 0
+    seed: int = Field(default=42, ge=0, le=2_147_483_647)
+    remove_background: bool = True
+    estimate_camera: bool = True
+    keep_largest: bool = False
+    save_checkpoints: bool = True
+    # Taubin passes on the rebuilt surface. More is smoother but softens small detail.
+    smoothing_passes: int = Field(default=6, ge=0, le=40)
+    # Watertight rebuild grid: 0 = automatic (match resolution, max 768), -1 = off, else explicit.
+    solid_grid: Literal[-1, 0, 512, 768] = 768
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# Resumes overwrite model.glb and the source image under the same job id, so browsers must revalidate.
+NO_CACHE = {"Cache-Control": "no-cache"}
+
+
+def _mesh_flags(settings: dict[str, Any]) -> list[str]:
+    # Jobs created before these options existed fall back to the engine defaults.
+    flags = ["--smoothing-passes", str(settings.get("smoothing_passes", 10))]
+    solid_grid = settings.get("solid_grid", 0)
+    if solid_grid == -1:
+        flags.extend(["--solid-grid", "0"])
+    elif solid_grid:
+        flags.extend(["--solid-grid", str(solid_grid)])
+    return flags
+
+
+def _job_dir(job_id: str) -> Path:
+    try:
+        normalized = str(uuid.UUID(job_id))
+    except ValueError:
+        raise HTTPException(404, "Generation not found.") from None
+    path = JOBS_ROOT / normalized
+    if not path.is_dir():
+        raise HTTPException(404, "Generation not found.")
+    return path
+
+
+def _read_registry() -> dict[str, dict[str, Any]]:
+    try:
+        data = json.loads(REGISTRY_PATH.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_registry(jobs: dict[str, dict[str, Any]]) -> None:
+    DATA_ROOT.mkdir(parents=True, exist_ok=True)
+    temp_path = REGISTRY_PATH.with_suffix(".tmp")
+    temp_path.write_text(json.dumps(jobs, indent=2))
+    os.replace(temp_path, REGISTRY_PATH)
+
+
+def _process_matches(job: dict[str, Any]) -> bool:
+    pid = job.get("pid")
+    if not isinstance(pid, int) or not psutil.pid_exists(pid):
+        return False
+    try:
+        command = " ".join(psutil.Process(pid).cmdline())
+    except (psutil.Error, OSError):
+        return False
+    is_pixal_command = "generate_pixal3d.py" in command or "resume_pixal3d.py" in command
+    return is_pixal_command and job["id"] in command
+
+
+def _log_path(job_id: str) -> Path:
+    return JOBS_ROOT / job_id / "generation.log"
+
+
+def _tail(path: Path, limit: int = 160) -> list[str]:
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - 96_000))
+            text = stream.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    return text.splitlines()[-limit:]
+
+
+def _stage_from_logs(lines: list[str]) -> str:
+    stages = {
+        "MoGe-2": "Estimating camera",
+        "Loading DINOv3": "Loading image encoder",
+        "Loading NAF": "Loading feature upsampler",
+        "Stage 1": "Generating sparse structure",
+        "Stage 2a": "Generating low-resolution shape",
+        "Stage 2b": "Upsampling geometry",
+        "Stage 2c": "Generating high-resolution shape",
+        "Stage 3": "Decoding geometry",
+        "Stage 4": "Generating texture",
+        "Stage 5": "Decoding texture",
+        "Stage 6": "Baking textures and exporting",
+        "Saved:": "Finalizing model",
+    }
+    for line in reversed(lines):
+        for marker, label in stages.items():
+            if marker in line:
+                return label
+    return "Starting inference"
+
+
+class JobManager:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.processes: dict[str, subprocess.Popen[bytes]] = {}
+        self.jobs = _read_registry()
+        self.recover()
+
+    def save(self) -> None:
+        _write_registry(self.jobs)
+
+    def recover(self) -> None:
+        changed = False
+        for job in self.jobs.values():
+            if job.get("status") != "running":
+                continue
+            if _process_matches(job):
+                job["stage"] = "Recovered running process"
+            elif (JOBS_ROOT / job["id"] / "model.glb").is_file():
+                job.update(status="completed", stage="Complete", finished_at=_now())
+            else:
+                job.update(status="failed", stage="Interrupted", finished_at=_now())
+                job["error"] = "The process ended before writing a model. Review the saved log."
+            changed = True
+        if changed:
+            self.save()
+
+    def active_job(self) -> dict[str, Any] | None:
+        with self.lock:
+            for job in self.jobs.values():
+                if job.get("status") == "running":
+                    if _process_matches(job):
+                        return job
+                    job.update(status="failed", stage="Interrupted", finished_at=_now())
+                    job["error"] = "The inference process is no longer running."
+                    self.save()
+            return None
+
+    def create(self, content: bytes, metadata: dict[str, Any], settings: GenerationSettings) -> dict[str, Any]:
+        if self.active_job():
+            raise HTTPException(409, "A generation is already running.")
+        setup = inspect_setup()
+        if not setup["ready"]:
+            raise HTTPException(409, {"message": "Complete local model setup before generating.", "setup": setup})
+        if psutil.virtual_memory().available < MIN_AVAILABLE_MEMORY_BYTES:
+            raise HTTPException(503, "Free at least 5 GB of memory before starting a generation.")
+        if shutil.disk_usage(DATA_ROOT.parent).free < MIN_GENERATION_DISK_BYTES:
+            raise HTTPException(507, "Free at least 2 GB of disk space before generating.")
+
+        job_id = str(uuid.uuid4())
+        job_dir = JOBS_ROOT / job_id
+        job_dir.mkdir(parents=True)
+        original_name = metadata["filename"]
+        image_suffix = Path(original_name).suffix.lower()
+        input_path = job_dir / f"original{image_suffix}"
+        input_path.write_bytes(content)
+        (job_dir / "settings.json").write_text(settings.model_dump_json(indent=2))
+        job = {
+            "id": job_id,
+            "status": "running",
+            "stage": "Queued",
+            "created_at": _now(),
+            "started_at": time.time(),
+            "finished_at": None,
+            "duration_seconds": None,
+            "pid": None,
+            "original_name": original_name,
+            "image": {key: metadata[key] for key in ("width", "height", "size_bytes", "format")},
+            "settings": settings.model_dump(),
+            "error": None,
+        }
+        with self.lock:
+            self.jobs[job_id] = job
+            self.save()
+        thread = threading.Thread(target=self._run, args=(job_id, input_path), daemon=True)
+        thread.start()
+        return self.public(job)
+
+    def _command(self, job: dict[str, Any], input_path: Path) -> list[str]:
+        settings = job["settings"]
+        job_dir = JOBS_ROOT / job["id"]
+        command = [
+            str(INFERENCE_PYTHON), "generate_pixal3d.py",
+            "--image", str(input_path), "--output", str(job_dir / "model.glb"),
+            "--resolution", str(settings["resolution"]),
+            "--texture-size", str(settings["texture_size"]),
+            "--target-faces", str(settings["target_faces"]),
+            "--seed", str(settings["seed"]),
+        ]
+        if settings["quantize"]:
+            command.extend(["--quantize", str(settings["quantize"])])
+        if not settings["remove_background"]:
+            command.append("--no-rembg")
+        if not settings["estimate_camera"]:
+            command.append("--no-moge")
+        if settings["keep_largest"]:
+            command.append("--keep-largest")
+        command.extend(_mesh_flags(settings))
+        if settings["save_checkpoints"]:
+            command.extend(["--save-checkpoints", str(job_dir / "checkpoints")])
+        return command
+
+    def _run(self, job_id: str, input_path: Path) -> None:
+        job = self.jobs[job_id]
+        command = self._command(job, input_path)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ENGINE_ROOT)
+        if env.get("HFTOKEN") and not env.get("HF_TOKEN"):
+            env["HF_TOKEN"] = env["HFTOKEN"]
+        log_path = _log_path(job_id)
+        try:
+            with log_path.open("ab") as log:
+                process = subprocess.Popen(
+                    command, cwd=ENGINE_ROOT, env=env, stdout=log,
+                    stderr=subprocess.STDOUT, start_new_session=True,
+                )
+                with self.lock:
+                    self.processes[job_id] = process
+                    job["pid"] = process.pid
+                    job["stage"] = "Loading local model weights"
+                    self.save()
+                return_code = process.wait()
+            with self.lock:
+                self.processes.pop(job_id, None)
+                job["finished_at"] = _now()
+                job["duration_seconds"] = round(time.time() - job["started_at"], 1)
+                if job["status"] == "cancelled":
+                    job["stage"] = "Cancelled"
+                elif return_code == 0 and (JOBS_ROOT / job_id / "model.glb").is_file():
+                    job.update(status="completed", stage="Complete", error=None)
+                else:
+                    lines = _tail(log_path)
+                    detail = next((line.strip() for line in reversed(lines) if line.strip()), "No diagnostic output was captured.")
+                    job.update(status="failed", stage="Failed", error=_actionable_error(detail, lines))
+                self.save()
+        except Exception as error:
+            with self.lock:
+                self.processes.pop(job_id, None)
+                job.update(status="failed", stage="Failed", finished_at=_now(),
+                            error=f"Could not start Pixal3D: {error}")
+                self.save()
+
+    def cancel(self, job_id: str) -> dict[str, Any]:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise HTTPException(404, "Generation not found.")
+            if job.get("status") != "running":
+                raise HTTPException(409, "This generation is not running.")
+            process = self.processes.get(job_id)
+            pid = process.pid if process else job.get("pid")
+            if not isinstance(pid, int) or not _process_matches(job):
+                raise HTTPException(409, "The recorded inference process is no longer available.")
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            job.update(status="cancelled", stage="Cancelling", finished_at=_now())
+            self.save()
+            return self.public(job)
+
+    def resume(self, job_id: str) -> dict[str, Any]:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise HTTPException(404, "Generation not found.")
+            checkpoint = JOBS_ROOT / job_id / "checkpoints" / "shape_latent.npz"
+            if job.get("status") not in {"failed", "cancelled"} or not checkpoint.is_file():
+                raise HTTPException(409, "Resume is available only when the upstream shape_latent checkpoint exists.")
+            if self.active_job():
+                raise HTTPException(409, "A generation is already running.")
+            job.update(status="running", stage="Resuming from shape latent", error=None,
+                       started_at=time.time(), finished_at=None, duration_seconds=None, pid=None)
+            self.save()
+        thread = threading.Thread(target=self._run_resume, args=(job_id,), daemon=True)
+        thread.start()
+        return self.public(job)
+
+    def _run_resume(self, job_id: str) -> None:
+        job = self.jobs[job_id]
+        job_dir = JOBS_ROOT / job_id
+        original = next(job_dir.glob("original.*"), None)
+        if original is None:
+            with self.lock:
+                job.update(status="failed", stage="Failed", error="Original input image is missing.")
+                self.save()
+            return
+        settings = job["settings"]
+        command = [
+            str(INFERENCE_PYTHON), "resume_pixal3d.py", "--image", str(original),
+            "--ckpt", str(job_dir / "checkpoints"), "--output", str(job_dir / "model.glb"),
+            "--texture-size", str(settings["texture_size"]),
+            "--target-faces", str(settings["target_faces"]), "--seed", str(settings["seed"]),
+        ]
+        if not settings["remove_background"]:
+            command.append("--no-rembg")
+        if settings["keep_largest"]:
+            command.append("--keep-largest")
+        command.extend(_mesh_flags(settings))
+        self._execute_resume(job, command)
+
+    def _execute_resume(self, job: dict[str, Any], command: list[str]) -> None:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ENGINE_ROOT)
+        if env.get("HFTOKEN") and not env.get("HF_TOKEN"):
+            env["HF_TOKEN"] = env["HFTOKEN"]
+        log_path = _log_path(job["id"])
+        try:
+            with log_path.open("ab") as log:
+                process = subprocess.Popen(command, cwd=ENGINE_ROOT, env=env,
+                                           stdout=log, stderr=subprocess.STDOUT,
+                                           start_new_session=True)
+                with self.lock:
+                    self.processes[job["id"]] = process
+                    job["pid"] = process.pid
+                    self.save()
+                return_code = process.wait()
+            with self.lock:
+                self.processes.pop(job["id"], None)
+                job["finished_at"] = _now()
+                job["duration_seconds"] = round(time.time() - job["started_at"], 1)
+                if job["status"] == "cancelled":
+                    job["stage"] = "Cancelled"
+                elif return_code == 0 and (JOBS_ROOT / job["id"] / "model.glb").is_file():
+                    job.update(status="completed", stage="Complete", error=None)
+                else:
+                    lines = _tail(log_path)
+                    detail = next((line.strip() for line in reversed(lines) if line.strip()), "Resume failed.")
+                    job.update(status="failed", stage="Failed", error=_actionable_error(detail, lines))
+                self.save()
+        except Exception as error:
+            with self.lock:
+                job.update(status="failed", stage="Failed", finished_at=_now(),
+                            error=f"Could not resume Pixal3D: {error}")
+                self.save()
+
+    def public(self, job: dict[str, Any]) -> dict[str, Any]:
+        job_id = job["id"]
+        directory = JOBS_ROOT / job_id
+        lines = _tail(_log_path(job_id))
+        elapsed = job.get("duration_seconds")
+        if job.get("status") == "running" and isinstance(job.get("started_at"), (int, float)):
+            elapsed = round(time.time() - job["started_at"], 1)
+        process_memory = None
+        pid = job.get("pid")
+        if isinstance(pid, int) and psutil.pid_exists(pid):
+            try:
+                process_memory = psutil.Process(pid).memory_info().rss
+            except psutil.Error:
+                pass
+        return {
+            "id": job_id,
+            "status": job.get("status"),
+            "stage": _stage_from_logs(lines) if job.get("status") == "running" else job.get("stage"),
+            "created_at": job.get("created_at"),
+            "duration_seconds": elapsed,
+            "original_name": job.get("original_name"),
+            "image": job.get("image"),
+            "settings": job.get("settings"),
+            "error": job.get("error"),
+            "logs": lines,
+            "memory_bytes": process_memory,
+            "has_model": (directory / "model.glb").is_file(),
+            "can_resume": job.get("status") in {"failed", "cancelled"} and
+                          (directory / "checkpoints" / "shape_latent.npz").is_file(),
+        }
+
+    def list(self) -> list[dict[str, Any]]:
+        with self.lock:
+            values = list(self.jobs.values())
+        return [self.public(job) for job in sorted(values, key=lambda item: item.get("created_at", ""), reverse=True)]
+
+
+def _actionable_error(detail: str, lines: list[str]) -> str:
+    text = "\n".join(lines).lower()
+    if "out of memory" in text or "memoryerror" in text or "allocation" in text and "failed" in text:
+        return "Pixal3D ran out of unified memory. Close other GPU-heavy apps and retry at 512 resolution, optionally with INT4."
+    if "permission" in text or "gated" in text or "401" in text or "403" in text:
+        return "Hugging Face denied access to a model file. Accept the model terms and authenticate with the local Hugging Face CLI."
+    return detail
+
+
+manager = JobManager()
+
+
+@app.post("/api/jobs")
+async def create_job(image: UploadFile = File(...), settings: str = Form("{}")) -> dict[str, Any]:
+    content, metadata = await validate_upload(image)
+    try:
+        parsed_settings = GenerationSettings.model_validate_json(settings)
+    except ValidationError as error:
+        raise HTTPException(422, error.errors()) from None
+    return manager.create(content, metadata, parsed_settings)
+
+
+@app.get("/api/jobs")
+def list_jobs() -> list[dict[str, Any]]:
+    return manager.list()
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str) -> dict[str, Any]:
+    _job_dir(job_id)
+    job = manager.jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "Generation not found.")
+    return manager.public(job)
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> dict[str, Any]:
+    _job_dir(job_id)
+    return manager.cancel(job_id)
+
+
+@app.post("/api/jobs/{job_id}/resume")
+def resume_job(job_id: str) -> dict[str, Any]:
+    _job_dir(job_id)
+    return manager.resume(job_id)
+
+
+@app.get("/api/jobs/{job_id}/download")
+def download_model(job_id: str) -> FileResponse:
+    model_path = _job_dir(job_id) / "model.glb"
+    if not model_path.is_file():
+        raise HTTPException(404, "This generation has no completed GLB.")
+    return FileResponse(model_path, filename=f"pixal3d-{job_id[:8]}.glb", media_type="model/gltf-binary", headers=NO_CACHE)
+
+
+@app.get("/api/jobs/{job_id}/original")
+def download_original(job_id: str) -> FileResponse:
+    directory = _job_dir(job_id)
+    original = next(directory.glob("original.*"), None)
+    if original is None:
+        raise HTTPException(404, "Original image not found.")
+    return FileResponse(original, filename=manager.jobs[job_id]["original_name"], headers=NO_CACHE)
+
+
+@app.get("/api/jobs/{job_id}/archive")
+def download_archive(job_id: str) -> FileResponse:
+    directory = _job_dir(job_id)
+    archive_path = directory / "generation-files.zip"
+    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in directory.rglob("*"):
+            if path.is_file() and path != archive_path:
+                archive.write(path, path.relative_to(directory))
+    return FileResponse(archive_path, filename=f"pixal3d-{job_id[:8]}-files.zip", headers=NO_CACHE)
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str) -> dict[str, bool]:
+    directory = _job_dir(job_id)
+    job = manager.jobs.get(job_id)
+    if job and job.get("status") == "running":
+        raise HTTPException(409, "Cancel the running generation before deleting it.")
+    shutil.rmtree(directory)
+    with manager.lock:
+        manager.jobs.pop(job_id, None)
+        manager.save()
+    return {"deleted": True}
+
+
+@app.post("/api/jobs/{job_id}/stl")
+def convert_to_stl(job_id: str) -> dict[str, Any]:
+    directory = _job_dir(job_id)
+    model_path = directory / "model.glb"
+    if not model_path.is_file():
+        raise HTTPException(404, "This generation has no completed GLB.")
+    import trimesh
+
+    loaded = trimesh.load(model_path, force="scene")
+    meshes = [geometry for geometry in loaded.geometry.values() if isinstance(geometry, trimesh.Trimesh)]
+    if not meshes:
+        raise HTTPException(422, "The GLB contains no triangle mesh to convert.")
+    merged = trimesh.util.concatenate(meshes)
+    # STL carries no colour, so drop the texture visuals first: splitting a
+    # textured mesh into components copies the texture for every component.
+    # GLB also splits vertices at texture seams, so rebuild by position.
+    mesh = trimesh.Trimesh(vertices=merged.vertices, faces=merged.faces, process=True)
+    stl_path = directory / "model.stl"
+    mesh.export(stl_path)
+    # trimesh 5 no longer provides edges_unique_counts; count edge uses directly.
+    _, edge_use = np.unique(mesh.edges_sorted, axis=0, return_counts=True)
+    non_manifold = int((edge_use > 2).sum())
+    components = len(mesh.split(only_watertight=False))
+    return {
+        "download_url": f"/api/jobs/{job_id}/stl/download",
+        "diagnostics": {
+            "watertight": bool(mesh.is_watertight),
+            "non_manifold_edges": non_manifold,
+            "components": components,
+            "bounds_dimensions": [round(float(value), 5) for value in mesh.extents],
+            "triangles": int(len(mesh.faces)),
+            "printable": False,
+            "warning": "STL removes colour and PBR materials. Export success does not confirm printability.",
+        },
+    }
+
+
+@app.get("/api/jobs/{job_id}/stl/download")
+def download_stl(job_id: str) -> FileResponse:
+    stl_path = _job_dir(job_id) / "model.stl"
+    if not stl_path.is_file():
+        raise HTTPException(404, "Convert this GLB to STL first.")
+    return FileResponse(stl_path, filename=f"pixal3d-{job_id[:8]}.stl", media_type="model/stl", headers=NO_CACHE)
+
+
+def _hf_cli() -> Path | None:
+    candidate = INFERENCE_PYTHON.parent / "hf"
+    if candidate.is_file():
+        return candidate
+    found = shutil.which("hf")
+    return Path(found) if found else None
+
+
+def _hf_authenticated() -> bool:
+    cli = _hf_cli()
+    if not cli:
+        return False
+    env = os.environ.copy()
+    if env.get("HFTOKEN") and not env.get("HF_TOKEN"):
+        env["HF_TOKEN"] = env["HFTOKEN"]
+    try:
+        result = subprocess.run(
+            [str(cli), "auth", "whoami"], capture_output=True, text=True,
+            timeout=8, check=False, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def _pixal3d_checkpoint_dir(home: Path) -> Path:
+    return (home / ".cache" / "huggingface" / "hub" /
+            "models--TencentARC--Pixal3D" / "snapshots" /
+            PIXAL3D_REVISION / "ckpts")
+
+
+def inspect_setup(
+    *, home: Path | None = None, engine_root: Path | None = None,
+    inference_python: Path | None = None, disk_path: Path | None = None,
+) -> dict[str, Any]:
+    home = home or Path.home()
+    engine_root = engine_root or ENGINE_ROOT
+    inference_python = inference_python or INFERENCE_PYTHON
+    disk_path = disk_path or DATA_ROOT.parent
+
+    pixal_dir = _pixal3d_checkpoint_dir(home)
+    pixal_missing = [name for name in PIXAL3D_FILES if not (pixal_dir / name).is_file()]
+    large_dir = (home / ".cache" / "huggingface" / "hub" /
+                 "models--microsoft--TRELLIS-image-large" / "snapshots" /
+                 TRELLIS_LARGE_REVISION / "ckpts")
+    trellis_4b_dir = (home / ".cache" / "huggingface" / "hub" /
+                      "models--microsoft--TRELLIS.2-4B" / "snapshots" /
+                      TRELLIS_4B_REVISION / "ckpts")
+    ss_decoder_available = ((pixal_dir / SS_DECODER).is_file() or
+                            (large_dir / SS_DECODER).is_file())
+    tex_decoder_available = ((pixal_dir / TEX_DECODER).is_file() or
+                             (trellis_4b_dir / TEX_DECODER).is_file())
+    dino_root = (home / ".cache" / "huggingface" / "hub" /
+                 "models--facebook--dinov3-vitl16-pretrain-lvd1689m" / "snapshots")
+    dino_files = list(dino_root.glob("*/*.safetensors")) if dino_root.is_dir() else []
+    naf_file = engine_root / "weights" / "naf_release.safetensors"
+
+    mlx_available = False
+    mlx_device = None
+    if inference_python.is_file():
+        try:
+            result = subprocess.run(
+                [str(inference_python), "-c",
+                 "import mlx.core as mx; print(mx.default_device())"],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            mlx_available = result.returncode == 0
+            mlx_device = result.stdout.strip() if mlx_available else None
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    try:
+        disk_free = shutil.disk_usage(disk_path).free
+    except OSError:
+        disk_free = 0
+    memory = psutil.virtual_memory()
+
+    arch = platform.machine()
+    apple_silicon = platform.system() == "Darwin" and arch in {"arm64", "aarch64"}
+    python_available = inference_python.is_file()
+    engine_available = (engine_root / "generate_pixal3d.py").is_file()
+    authenticated = _hf_authenticated()
+    ready = all((apple_silicon, python_available, engine_available, mlx_available,
+                 not pixal_missing, ss_decoder_available, tex_decoder_available,
+                 bool(dino_files), naf_file.is_file()))
+
+    return {
+        "ready": ready,
+        "system": {
+            "platform": platform.platform(), "architecture": arch,
+            "macos": platform.mac_ver()[0] or None,
+            "apple_silicon": apple_silicon,
+            "memory_total_bytes": memory.total,
+            "memory_available_bytes": memory.available,
+        },
+        "runtime": {
+            "python": str(inference_python), "python_available": python_available,
+            "engine_path": str(engine_root), "engine_available": engine_available,
+            "mlx_available": mlx_available, "mlx_device": mlx_device,
+        },
+        "models": {
+            "pixal3d_available": not pixal_missing, "pixal3d_missing": pixal_missing,
+            "pixal3d_directory": str(pixal_dir),
+            "dinov3_available": bool(dino_files), "dinov3_directory": str(dino_root),
+            "naf_available": naf_file.is_file(), "naf_path": str(naf_file),
+            "sparse_decoder_available": ss_decoder_available,
+            "texture_decoder_available": tex_decoder_available,
+        },
+        "hugging_face": {
+            "cli_available": _hf_cli() is not None, "authenticated": authenticated,
+            "dinov3_access_url": f"https://huggingface.co/{DINOV3_REPO}",
+        },
+        "storage": {"free_bytes": disk_free, "download_required_bytes": 27_000_000_000},
+    }
+
+
+async def validate_upload(upload: UploadFile) -> tuple[bytes, dict[str, Any]]:
+    from io import BytesIO
+
+    filename = Path(upload.filename or "image").name
+    if Path(filename).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+        raise HTTPException(415, "Choose a PNG, JPEG, or WebP image.")
+    content = await upload.read(MAX_UPLOAD_BYTES + 1)
+    if not content:
+        raise HTTPException(400, "The uploaded image is empty.")
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "Images must be 20 MB or smaller.")
+
+    try:
+        with Image.open(BytesIO(content)) as image:
+            if image.format not in ALLOWED_FORMATS:
+                raise HTTPException(415, "Choose a PNG, JPEG, or WebP image.")
+            width, height, image_format = image.width, image.height, image.format
+            image.verify()
+    except (UnidentifiedImageError, OSError):
+        raise HTTPException(400, "This file is not a readable image.") from None
+
+    if width < 128 or height < 128:
+        raise HTTPException(400, "Use an image at least 128 x 128 pixels.")
+    if width > 12000 or height > 12000:
+        raise HTTPException(400, "Image dimensions must be 12,000 pixels or smaller.")
+    return content, {
+        "filename": filename, "format": image_format, "width": width,
+        "height": height, "size_bytes": len(content),
+    }
+
+
+@app.get("/api/status")
+def status() -> dict[str, Any]:
+    return inspect_setup()
+
+
+@app.post("/api/validate-image")
+async def validate_image(image: UploadFile = File(...)) -> dict[str, Any]:
+    _, metadata = await validate_upload(image)
+    return metadata
+
+
+def _setup_state() -> dict[str, Any]:
+    try:
+        state = json.loads(SETUP_STATE_PATH.read_text())
+    except (OSError, json.JSONDecodeError):
+        state = {"status": "idle", "kind": None, "message": None}
+    state["logs"] = _tail(SETUP_LOG, limit=200)
+    return state
+
+
+def _save_setup_state(state: dict[str, Any]) -> None:
+    DATA_ROOT.mkdir(parents=True, exist_ok=True)
+    temp = SETUP_STATE_PATH.with_suffix(".tmp")
+    temp.write_text(json.dumps(state, indent=2))
+    os.replace(temp, SETUP_STATE_PATH)
+
+
+def _setup_worker(kind: Literal["runtime", "download"]) -> None:
+    global SETUP_PROCESS
+    script = PROJECT_ROOT / "scripts" / (
+        "setup_runtime.sh" if kind == "runtime" else "download_models.sh"
+    )
+    env = os.environ.copy()
+    if env.get("HFTOKEN") and not env.get("HF_TOKEN"):
+        env["HF_TOKEN"] = env["HFTOKEN"]
+    try:
+        with SETUP_LOG.open("ab") as log:
+            process = subprocess.Popen(
+                ["/bin/bash", str(script)], cwd=PROJECT_ROOT, env=env,
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            with SETUP_LOCK:
+                SETUP_PROCESS = process
+                state = _setup_state()
+                state.update(pid=process.pid, message=f"{kind.title()} task is running.")
+                _save_setup_state({key: value for key, value in state.items() if key != "logs"})
+            return_code = process.wait()
+        with SETUP_LOCK:
+            SETUP_PROCESS = None
+            state = _setup_state()
+            if return_code == 0 and kind == "runtime":
+                message = "Pixal3D runtime installed."
+            elif return_code == 0:
+                message = "Download task finished. Check model status; DINOv3 may still require approval."
+            else:
+                message = "Setup failed. Review the log for the exact command and error."
+            state.update(
+                status="complete" if return_code == 0 else "failed",
+                finished_at=_now(),
+                message=message,
+            )
+            _save_setup_state({key: value for key, value in state.items() if key != "logs"})
+    except Exception as error:
+        with SETUP_LOCK:
+            SETUP_PROCESS = None
+            _save_setup_state({
+                "status": "failed", "kind": kind, "finished_at": _now(),
+                "message": f"Could not start setup: {error}",
+            })
+
+
+def _start_setup(kind: Literal["runtime", "download"]) -> dict[str, Any]:
+    with SETUP_LOCK:
+        current = _setup_state()
+        process = SETUP_PROCESS
+        if current.get("status") == "running" and process and process.poll() is None:
+            raise HTTPException(409, "A setup task is already running.")
+        DATA_ROOT.mkdir(parents=True, exist_ok=True)
+        SETUP_LOG.write_text(f"[{_now()}] Starting {kind} setup.\n")
+        _save_setup_state({"status": "running", "kind": kind, "started_at": _now()})
+    thread = threading.Thread(target=_setup_worker, args=(kind,), daemon=True)
+    thread.start()
+    return _setup_state()
+
+
+@app.get("/api/setup/progress")
+def setup_progress() -> dict[str, Any]:
+    return _setup_state()
+
+
+@app.post("/api/setup/runtime")
+def install_runtime() -> dict[str, Any]:
+    return _start_setup("runtime")
+
+
+@app.post("/api/setup/download")
+def download_models() -> dict[str, Any]:
+    free = shutil.disk_usage(DATA_ROOT.parent).free
+    if free < 27_000_000_000:
+        raise HTTPException(507, "Model setup needs about 27 GB free for Pixal3D and DINOv3 weights.")
+    return _start_setup("download")
+
+
+WEB_ROOT = PROJECT_ROOT / "frontend" / "dist"
+if WEB_ROOT.is_dir():
+    app.mount("/", StaticFiles(directory=WEB_ROOT, html=True), name="studio")

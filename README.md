@@ -1,0 +1,119 @@
+# Next Dimension
+
+**Turn a single image into a print-ready 3D model, entirely on your Mac.**
+
+Next Dimension is a local studio for image-to-3D generation on Apple Silicon. Drop in a picture, optionally crop it, and the app produces a textured GLB and a closed, watertight mesh you can export as STL for 3D printing. Inference runs on-device with [Pixal3D-MLX](https://github.com/lyonsno/pixal3d-mlx) on MLX/Metal, so nothing is uploaded to a cloud service.
+
+![Next Dimension studio, dark theme](docs/screenshots/studio-dark.png)
+
+## Features
+
+- **One image in, one model out.** Upload PNG, JPEG or WebP; background removal and camera estimation are on by default.
+- **Crop before you generate.** A built-in crop tool with free and fixed aspect ratios (1:1, 3:4, 2:3, 4:5) and numeric fields.
+- **Solid, printable meshes.** Each mesh is rebuilt as a closed surface before simplification, so thin shells and shredded hair/edges are filled rather than left open. See [How the solid rebuild works](#how-the-solid-rebuild-works).
+- **Tunable output.** Resolution (512 or 1024), target face count (10k to 1M), watertight grid (auto, 512, 768, or off) and smoothing passes (0 to 40) are all exposed in the Advanced panel.
+- **Interactive 3D viewer** with camera views and lighting presets.
+- **History.** Every generation keeps its source image, settings, logs and checkpoints. Reopen any past run, reuse its source as a new input, or download it.
+- **Exports.** GLB (textured), a full local archive, and STL with local `trimesh` diagnostics (manifold, watertight and volume checks).
+- **Light and dark themes.** Follows your system setting by default and can be switched from the top bar.
+
+| Advanced settings | Light theme |
+| --- | --- |
+| ![Advanced generation settings](docs/screenshots/settings.png) | ![Studio in light theme](docs/screenshots/studio-light.png) |
+
+## Requirements
+
+- Apple Silicon Mac running macOS 14 or newer
+- Memory: 1024 resolution (the default) peaks at roughly 13 to 17 GB, so 16 GB works but 32 GB is more comfortable. 512 resolution is lighter and suits smaller machines.
+- About 27 GB of free disk space for Pixal3D and DINOv3 model files, plus room for outputs
+- `uv`, Node.js 20.19+ or 22.12+, npm, Git, `curl` and `lsof`
+- A Hugging Face account with approved access to the gated DINOv3 model
+
+## Quick start
+
+```bash
+git clone https://github.com/ConnorMcShane/next-dimension.git
+cd next-dimension
+./start.sh
+```
+
+Open the printed `http://localhost:8000` URL. `start.sh` creates the backend environment, installs backend dependencies, builds the frontend and binds the server to `127.0.0.1`. If port 8000 is busy, it picks the next free port up to 8010.
+
+On first run the setup screen installs Pixal3D-MLX into a separate Python 3.12 environment. Then:
+
+1. Request access to the DINOv3 model on Hugging Face; the setup screen links to the exact page.
+2. Authenticate in a terminal with `hf auth login`. The UI never asks for a token; if `HFTOKEN` is exported in the shell that runs `./start.sh`, the server uses it without returning it to the browser.
+3. Use the download action in the setup screen. It fetches the pinned Pixal3D revision, the DINOv3 weights and the small NAF checkpoint, then converts it. Files already in the Hugging Face cache are reused.
+
+Stop the server with `./stop.sh`.
+
+## Using the studio
+
+1. **Upload** an image, or crop it first with the crop tool.
+2. **Adjust** settings under *Advanced options* if you need to. The defaults are tuned for printable output:
+
+   | Setting | Default | What it does |
+   | --- | --- | --- |
+   | Resolution | 1024 | Shape resolution. 512 is faster and uses less memory. |
+   | Target faces | 500,000 | Triangle count after simplification. Higher keeps more detail. |
+   | Watertight grid | 768 | Voxel grid for the solid rebuild. Auto uses the shape resolution, capped at 768. Off keeps the raw mesh. |
+   | Smoothing passes | 6 | Taubin smoothing iterations applied to the solid. More passes give smoother surfaces but soften fine detail. |
+   | Texture size | 1024 | Resolution of the baked texture. |
+
+3. **Generate**. Progress comes from the upstream stage logs; no percentage is invented.
+4. **Inspect** the result in the viewer, then **download** the GLB, the archive, or convert to STL.
+
+Generations are stored in:
+
+```text
+~/Library/Application Support/Pixal3D Studio/generations/
+```
+
+Hugging Face model files stay in the standard `~/.cache/huggingface/hub` cache.
+
+## How the solid rebuild works
+
+The upstream dual-grid extractor produces a surface that often has open boundaries and non-manifold edges, which is why hair and thin features can look shredded when simplified. Next Dimension rebuilds the mesh before simplifying it (`engine/pixal3d-mlx/trellmlx/solid_mesh.py`):
+
+1. Open boundary loops are capped.
+2. The surface is voxelized on the watertight grid and sealed morphologically.
+3. The exterior is flood-filled, and the enclosed volume is re-extracted with marching cubes.
+4. Taubin smoothing removes voxel stair-steps without shrinking the shape.
+5. Decimation to the target face count runs on the closed mesh.
+
+The result is a closed solid suitable for slicing. Set the watertight grid to *Off* to skip this step.
+
+## Testing
+
+```bash
+uv pip install --python .venv/bin/python -r backend/requirements-dev.txt
+.venv/bin/python -m pytest tests/test_backend.py -q
+
+npm --prefix frontend ci
+npm --prefix frontend test
+npm --prefix frontend run build
+```
+
+The inference environment is isolated in `.inference-venv`, and the upstream checkout lives in the git-ignored `engine/` directory. Run `./scripts/setup_runtime.sh` (or use the setup screen) to install or update it.
+
+## Project layout
+
+```text
+backend/       FastAPI service: uploads, jobs, setup, STL conversion
+frontend/      React + TypeScript + Vite interface (vitest tests)
+engine/        Pixal3D-MLX checkout with the solid rebuild (git-ignored)
+scripts/       Runtime setup, model download and NAF conversion
+tests/         Backend tests
+```
+
+## Limitations
+
+- Generation needs approved DINOv3 access and locally downloaded weights. Without them the app reports the missing setup instead of failing mid-run.
+- The model is single-image conditioned. Cluttered scenes and multi-view collages can produce fused or incomplete geometry, so use a single subject.
+- 1024 generation is memory-heavy. Close other large applications first, and keep the laptop plugged in: long runs are slow on battery.
+- The solid rebuild removes features thinner than about one voxel. It fills gaps, so the result is a solid rather than the thin shell the raw mesh describes.
+- STL output is not color-preserving, and the diagnostics are a check, not a guarantee of printability. Meshes generated before the solid rebuild are not watertight and should be regenerated.
+
+## Credits and license
+
+Built on [Pixal3D-MLX](https://github.com/lyonsno/pixal3d-mlx) by [@lyonsno](https://github.com/lyonsno), also MIT licensed. This project is released under the [MIT License](LICENSE). Model weights are governed by their own licenses on Hugging Face.
