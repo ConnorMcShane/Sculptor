@@ -4,7 +4,7 @@
 
 Sculptor is a local studio for image-to-3D generation on Apple Silicon. Drop in a picture, optionally crop it, and the app produces a textured GLB and a closed, watertight mesh you can export as STL for 3D printing. Inference runs on-device with [Pixal3D-MLX](https://github.com/lyonsno/pixal3d-mlx) on MLX/Metal, so nothing is uploaded to a cloud service.
 
-![Sculptor studio, dark theme](docs/screenshots/studio-dark.png)
+![Sculptor studio showing the front of a generated model and its source image](docs/screenshots/studio-light.png)
 
 ## Features
 
@@ -17,9 +17,7 @@ Sculptor is a local studio for image-to-3D generation on Apple Silicon. Drop in 
 - **Exports.** GLB (textured), a full local archive, and STL with local `trimesh` diagnostics (manifold, watertight and volume checks).
 - **Light and dark themes.** Follows your system setting by default and can be switched from the top bar.
 
-| Advanced settings | Light theme |
-| --- | --- |
-| ![Advanced generation settings](docs/screenshots/settings.png) | ![Studio in light theme](docs/screenshots/studio-light.png) |
+![Advanced generation settings beside the source image and viewer](docs/screenshots/settings.png)
 
 ## Requirements
 
