@@ -39,4 +39,6 @@ if [[ ! -x "$PYTHON" ]]; then
 fi
 
 uv pip install --python "$PYTHON" -e "$ENGINE_ROOT" 'opencv-python<5'
+# MoGe-2 weights ship as PyTorch checkpoints; moge-mlx loads them with torch (CPU).
+uv pip install --python "$PYTHON" torch
 printf '\nPixal3D-MLX runtime is installed in %s\n' "$ROOT/.inference-venv"
