@@ -31,23 +31,23 @@
   background: var(--bg);
 }
 :root[data-theme="light"] {
-  --bg: #f3f4f0;
-  --surface-sunken: #e9ece6;
-  --surface: #ffffff;
-  --surface-raised: #f1f3ee;
-  --surface-hi: #e2e6df;
-  --text-strong: #161b1a;
-  --text: #33403b;
-  --text-muted: #5b6763;
-  --text-dim: #6e7a75;
-  --accent: #4f7d17;
-  --accent-strong: #3f6812;
+  --bg: #f5f1ea;
+  --surface-sunken: #ebe5da;
+  --surface: #fffdf8;
+  --surface-raised: #f7f3ec;
+  --surface-hi: #e8e1d4;
+  --text-strong: #241f1a;
+  --text: #4a4139;
+  --text-muted: #7a6f63;
+  --text-dim: #9a8f82;
+  --accent: #b8552e;
+  --accent-strong: #9a4220;
   --on-accent: #ffffff;
-  --copper: #b35a33;
-  --danger: #c0453a;
-  --line: rgba(22, 27, 26, .1);
-  --line-strong: rgba(22, 27, 26, .18);
-  --border-strong: #b7c0ba;
+  --copper: #b8552e;
+  --danger: #b3382c;
+  --line: rgba(36, 31, 26, .1);
+  --line-strong: rgba(36, 31, 26, .18);
+  --border-strong: #cfc6b6;
   color-scheme: light;
 }
 * { box-sizing: border-box; }
@@ -106,9 +106,13 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .device-led { width: 5px; height: 5px; }
 .mobile-brand, .mobile-menu { display: none; }
 
-.workbench { min-height: calc(100vh - 58px); display: grid; grid-template-columns: minmax(235px,286px) minmax(320px,1fr) minmax(255px,292px); gap: 17px; padding: 22px 19px 18px; }
+.workbench { min-height: calc(100vh - 58px); display: grid; grid-template-columns: 300px minmax(0,1fr) 300px; grid-template-rows: auto minmax(0,1fr); align-items: start; gap: 17px; padding: 22px 19px 18px; }
+.workbench > .section-heading { grid-column: 1 / -1; grid-row: 1; }
+.workbench > .input-rail { grid-column: 1; grid-row: 2; }
+.workbench > .model-stage { grid-column: 2; grid-row: 2; }
+.workbench > .settings-panel { grid-column: 3; grid-row: 2; }
 .input-rail { min-width: 0; display: flex; flex-direction: column; }
-.section-heading { margin: 5px 0 20px; }
+.section-heading { margin: 0 0 22px; }
 .eyebrow { margin: 0 0 9px; color: var(--accent); font: 9px/1.2 var(--mono); }
 .section-heading h1 { margin: 0; color: var(--text-strong); font-size: 25px; line-height: 1.15; font-weight: 520; }
 .section-heading > p:last-child { margin: 8px 0 0; color: var(--text-muted); font-size: 11px; }
@@ -345,21 +349,32 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 @keyframes pulse { 50% { opacity: .45; } }
 @keyframes content-in { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 
+@media (min-width: 801px) {
+  .studio-shell { grid-template-columns: 76px minmax(0,1fr); }
+  .sidebar { padding: 20px 12px 16px; }
+  .brand-lockup { justify-content: center; padding: 0; }
+  .new-project-button { justify-content: center; height: 40px; margin: 24px 0 22px; padding: 0; }
+  .nav-button { justify-content: center; padding: 0; }
+  .sidebar-history, .sidebar-footer { display: none; }
+  .nav-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+}
 @media (max-width: 1360px) {
-  .workbench { grid-template-columns: minmax(220px,260px) minmax(300px,1fr) minmax(238px,260px); gap: 12px; padding-inline: 13px; }
+  .workbench { grid-template-columns: 260px minmax(0,1fr) 260px; gap: 12px; padding-inline: 13px; }
   .compact-select { max-width: 78px; }
   .background-select { display: none; }
 }
 @media (max-width: 1120px) {
-  .studio-shell { grid-template-columns: 205px minmax(0,1fr); }
+  .studio-shell { grid-template-columns: 76px minmax(0,1fr); }
   .workbench { grid-template-columns: minmax(230px,290px) minmax(0,1fr); }
-  .settings-panel { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: 18px; align-content: start; }
+  .settings-panel { grid-column: 1 / -1; grid-row: 3; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: 18px; align-content: start; }
   .settings-panel > .panel-heading, .settings-panel > .settings-divider, .settings-panel > .advanced-toggle, .settings-panel > .advanced-options, .settings-panel > .hardware-mini, .settings-panel > .hardware-storage, .settings-panel > .memory-note { grid-column: 1 / -1; }
   .settings-panel > .panel-heading { margin-bottom: 10px; }
   .model-stage { min-height: 560px; }
 }
 @media (max-width: 800px) {
   .studio-shell { display: block; }
+  .workbench > * { grid-row: auto !important; grid-column: 1 / -1 !important; }
+  .nav-text { position: static; width: auto; height: auto; overflow: visible; clip: auto; }
   .sidebar { position: static; width: 100%; height: auto; min-height: 0; display: block; padding: 9px 12px 5px; border-right: 0; border-bottom: 1px solid var(--line); }
   .sidebar .brand-lockup, .sidebar .new-project-button, .sidebar .nav-label, .sidebar-history, .sidebar-footer { display: none; }
   .primary-nav { display: flex; gap: 3px; overflow-x: auto; }

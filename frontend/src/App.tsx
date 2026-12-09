@@ -354,15 +354,15 @@ function App() {
           <div className="brand-mark">
             <Box size={20} strokeWidth={2.2} />
           </div>
-          <div>
+          <div className="nav-text">
             <span className="brand-name">Sculptor</span>
             <span className="brand-caption">LOCAL 3D STUDIO</span>
           </div>
         </div>
         <button className="new-project-button" onClick={startNewGeneration}>
-          <ImagePlus size={16} /> New generation <span>⌘ N</span>
+          <ImagePlus size={16} /> <span className="nav-text">New generation</span> <span className="nav-text">⌘ N</span>
         </button>
-        <p className="nav-label">WORKSPACE</p>
+        <p className="nav-label nav-text">WORKSPACE</p>
         <nav className="primary-nav" aria-label="Main navigation">
           <NavButton
             active={page === 'studio'}
@@ -466,12 +466,12 @@ function App() {
 
         {page === 'studio' && (
           <main className="workbench">
+            <section className="section-heading">
+              <p className="eyebrow">IMAGE TO OBJECT</p>
+              <h1>Make it tangible.</h1>
+              <p>One image in. One textured model out.</p>
+            </section>
             <div className="input-rail">
-              <section className="section-heading">
-                <p className="eyebrow">IMAGE TO OBJECT</p>
-                <h1>Make it tangible.</h1>
-                <p>One image in. One textured model out.</p>
-              </section>
               <UploadPanel
                 sourceJob={selectedJob}
                 onReuse={() => selectedJob && reuseSource(selectedJob)}
@@ -713,10 +713,10 @@ function NavButton({
   onClick: () => void
 }) {
   return (
-    <button className={`nav-button ${active ? 'active' : ''}`} onClick={onClick}>
+    <button className={`nav-button ${active ? 'active' : ''}`} onClick={onClick} title={label}>
       {icon}
-      <span>{label}</span>
-      {count !== undefined && count > 0 && <small>{count}</small>}
+      <span className="nav-text">{label}</span>
+      {count !== undefined && count > 0 && <small className="nav-text">{count}</small>}
     </button>
   )
 }
