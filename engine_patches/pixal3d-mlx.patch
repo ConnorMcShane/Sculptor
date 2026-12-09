@@ -1,17 +1,26 @@
 diff --git a/generate.py b/generate.py
-index 28c1246..fdb0fa8 100644
+index 28c1246..8392365 100644
 --- a/generate.py
 +++ b/generate.py
-@@ -95,6 +95,8 @@ def _cleanup_and_simplify_mesh(
+@@ -95,10 +95,17 @@ def _cleanup_and_simplify_mesh(
      keep_largest=False,
      cleanup_mesh=None,
      simplify=None,
 +    solid_grid=None,
++    solidify_fn=None,
 +    smoothing_passes=10,
      log=print,
  ):
      """Run mesh cleanup and multi-pass simplification.
-@@ -116,24 +118,36 @@ def _cleanup_and_simplify_mesh(
+ 
++    solidify_fn, if given, replaces the solid rebuild: it maps (vertices, faces)
++    to a closed (vertices, faces). Region refinement uses it to merge a detail
++    mesh into the full surface.
++
+     Every cleaned exit ends with one winding-unification pass, as the source
+     pipeline always orients after fill_holes (whose caps are not coherent).
+     Known source-parity limit: the post-final-simplify cleanup_mesh pass still
+@@ -116,24 +123,39 @@ def _cleanup_and_simplify_mesh(
          from trellmlx.mesh_cleanup import orient_faces_by_adjacency
          return orient_faces_by_adjacency(vertices, faces, verbose=False)
  
@@ -51,14 +60,17 @@ index 28c1246..fdb0fa8 100644
 +            component_filter_applied = True
 +            return result
 +
-+    if not no_cleanup and solid_grid:
++    if not no_cleanup and (solidify_fn is not None or solid_grid):
 +        # Rebuilding a closed surface replaces the first cleanup pass: the raw
 +        # dual-grid mesh is non-manifold, and simplifying it keeps the damage.
-+        from sculptor_ext.solid_mesh import solidify_mesh
 +        t0 = time.perf_counter()
-+        vertices, faces = solidify_mesh(
-+            vertices, faces, grid_res=solid_grid, taubin_iterations=smoothing_passes, log=log,
-+        )
++        if solidify_fn is not None:
++            vertices, faces = solidify_fn(vertices, faces)
++        else:
++            from sculptor_ext.solid_mesh import solidify_mesh
++            vertices, faces = solidify_mesh(
++                vertices, faces, grid_res=solid_grid, taubin_iterations=smoothing_passes, log=log,
++            )
 +        log(f"  Solidify: {time.perf_counter()-t0:.1f}s", flush=True)
 +        component_filter_applied = True  # solid bodies were already filtered
 +        solidified = True
@@ -66,7 +78,7 @@ index 28c1246..fdb0fa8 100644
          t0 = time.perf_counter()
          vertices, faces = cleanup_mesh(vertices, faces, keep_largest=keep_largest, do_fix_normals=False)
          log(f"  Cleanup pass 1: {time.perf_counter()-t0:.1f}s", flush=True)
-@@ -143,7 +157,13 @@ def _cleanup_and_simplify_mesh(
+@@ -143,7 +165,13 @@ def _cleanup_and_simplify_mesh(
  
      if simplify is None:
          import fast_simplification
@@ -81,7 +93,7 @@ index 28c1246..fdb0fa8 100644
  
      # Pass 1: Aggressive simplify to 3x target, then cleanup
      t0 = time.perf_counter()
-@@ -154,7 +174,7 @@ def _cleanup_and_simplify_mesh(
+@@ -154,7 +182,7 @@ def _cleanup_and_simplify_mesh(
              vertices, faces, target_reduction=1.0 - ratio,
          )
          log(f"  Coarse simplify: {len(faces):,}F ({time.perf_counter()-t0:.1f}s)", flush=True)
@@ -90,7 +102,7 @@ index 28c1246..fdb0fa8 100644
              vertices, faces = cleanup_mesh(vertices, faces, keep_largest=keep_largest, do_fix_normals=False, verbose=False)
  
      if len(faces) <= target_faces:
-@@ -178,7 +198,9 @@ def _cleanup_and_simplify_mesh(
+@@ -178,7 +206,9 @@ def _cleanup_and_simplify_mesh(
              break
      log(f"  Final simplify: {len(vertices):,}V {len(faces):,}F "
          f"({time.perf_counter()-t0:.1f}s)", flush=True)
@@ -102,13 +114,15 @@ index 28c1246..fdb0fa8 100644
          vertices, faces = cleanup_mesh(vertices, faces, keep_largest=keep_largest)
          log(f"  Cleanup pass 2: {time.perf_counter()-t0:.1f}s", flush=True)
 diff --git a/generate_pixal3d.py b/generate_pixal3d.py
-index 16e5d5f..b73b766 100644
+index 16e5d5f..0db62a0 100644
 --- a/generate_pixal3d.py
 +++ b/generate_pixal3d.py
-@@ -288,11 +288,23 @@ def main():
+@@ -288,11 +288,25 @@ def main():
                          help="Resume from checkpoints — redirects to resume_pixal3d.py")
      parser.add_argument("--no-cleanup", action="store_true")
      parser.add_argument("--keep-largest", action="store_true")
++    parser.add_argument("--raw-mesh-out", metavar="PATH",
++                        help="Save the raw extracted mesh (vertices, faces) to PATH and stop before cleanup and texture")
 +    parser.add_argument("--solid-grid", type=int, default=None,
 +                        help="Voxel grid for the watertight rebuild (default: resolution capped at 768; 0 disables)")
 +    parser.add_argument("--smoothing-passes", type=int, default=10,
@@ -129,7 +143,7 @@ index 16e5d5f..b73b766 100644
      args = parser.parse_args()
  
      # Redirect --resume to the dedicated resume script
-@@ -311,6 +323,11 @@ def main():
+@@ -311,6 +325,11 @@ def main():
              cmd.append("--no-cleanup")
          if args.keep_largest:
              cmd.append("--keep-largest")
@@ -141,7 +155,7 @@ index 16e5d5f..b73b766 100644
          if args.fov > 0:
              cmd.extend(["--fov", str(args.fov)])
          print(f"Resuming via resume_pixal3d.py --ckpt {args.resume}", flush=True)
-@@ -471,8 +488,8 @@ def main():
+@@ -471,8 +490,8 @@ def main():
      from trellmlx.models.pixal3d_flow import Pixal3DSLatFlowModel
      from trellmlx.models.shape_slat_decoder import SLatDecoder
  
@@ -152,8 +166,15 @@ index 16e5d5f..b73b766 100644
  
      # Extract proj features for shape LR stage (grid=32, image=512, NAF→proj_in=2048)
      # Note: without NAF upsampling, proj_in=1024. The Pixal3D shape models
-@@ -649,11 +666,14 @@ def main():
+@@ -647,13 +666,21 @@ def main():
+     )
+     print(f"  Extracted: {time.perf_counter()-t0:.1f}s ({len(vertices):,}V {len(faces):,}F)", flush=True)
  
++    if args.raw_mesh_out:
++        np.savez(args.raw_mesh_out, vertices=vertices, faces=faces)
++        print(f"Raw mesh saved: {args.raw_mesh_out}", flush=True)
++        return
++
      # Use the same multi-pass cleanup+simplify as trellis2mlx generate.py
      from generate import _cleanup_and_simplify_mesh
 +    from sculptor_ext.solid_mesh import resolve_solid_grid
@@ -167,7 +188,7 @@ index 16e5d5f..b73b766 100644
      )
  
      if save_ckpts:
-@@ -669,8 +689,8 @@ def main():
+@@ -669,8 +696,8 @@ def main():
      # === Stage 4: Texture (proj, 1024) ===
      print("\n=== Stage 4: Texture SLat (proj, 1024) ===", flush=True)
  
@@ -179,10 +200,41 @@ index 16e5d5f..b73b766 100644
      # Extract proj features for texture stage
      # Same image_size tradeoff as shape HR
 diff --git a/resume_pixal3d.py b/resume_pixal3d.py
-index d415f33..84899a7 100644
+index d415f33..5f7f0e7 100644
 --- a/resume_pixal3d.py
 +++ b/resume_pixal3d.py
-@@ -41,6 +41,14 @@ def main():
+@@ -29,6 +29,30 @@ from generate_pixal3d import (
+ )
+ 
+ 
++def _detail_solidify(detail_dir, grid_res, smoothing_passes):
++    """Build the solidify_fn that merges a detail reconstruction into the global surface.
++
++    Aligns the detail on first use and stores the alignment in detail.json.
++    """
++    import json
++    from sculptor_ext.region_merge import align_detail, merge_detail
++
++    raw = np.load(os.path.join(detail_dir, "raw_mesh.npz"))
++    detail_v, detail_f = raw["vertices"], raw["faces"]
++    info_path = os.path.join(detail_dir, "detail.json")
++    with open(info_path) as fh:
++        info = json.load(fh)
++
++    def solidify(global_v, global_f):
++        if "alignment" not in info:
++            info["alignment"] = align_detail(global_v, detail_v, info, log=print)
++            with open(info_path, "w") as fh:
++                json.dump(info, fh, indent=2)
++        return merge_detail(global_v, global_f, detail_v, detail_f, info, grid_res, smoothing_passes, print)
++
++    return solidify
++
++
+ def main():
+     parser = argparse.ArgumentParser(description="Resume Pixal3D from checkpoint")
+     parser.add_argument("--image", required=True)
+@@ -41,6 +65,18 @@ def main():
      parser.add_argument("--no-rembg", action="store_true")
      parser.add_argument("--no-cleanup", action="store_true")
      parser.add_argument("--keep-largest", action="store_true")
@@ -194,32 +246,264 @@ index d415f33..84899a7 100644
 +                        help="Guidance strength for texture (1.0 = none; higher = stronger image colour, can oversaturate)")
 +    parser.add_argument("--smoothing-passes", type=int, default=10,
 +                        help="Taubin smoothing passes on the rebuilt surface (0 disables; more is smoother, less detail)")
++    parser.add_argument("--detail", metavar="DIR",
++                        help="Region refinement: merge DIR/raw_mesh.npz into the full surface using DIR/detail.json")
++    parser.add_argument("--reuse-texture", action="store_true",
++                        help="Load the decoded texture voxels from the checkpoint instead of re-running texture stages 4 and 5")
      args = parser.parse_args()
  
      mx.random.seed(args.seed)
-@@ -118,11 +126,14 @@ def main():
+@@ -118,111 +154,135 @@ def main():
      print(f"  Extracted: {time.perf_counter()-t0:.1f}s ({len(vertices):,}V {len(faces):,}F)", flush=True)
  
      from generate import _cleanup_and_simplify_mesh
 +    from sculptor_ext.solid_mesh import resolve_solid_grid
++    solid_grid = resolve_solid_grid(args.solid_grid, hr_resolution)
++    solidify_fn = None
++    if args.detail:
++        if solid_grid is None or args.no_cleanup:
++            raise SystemExit("--detail needs the solid rebuild (do not pass --no-cleanup or --solid-grid 0)")
++        solidify_fn = _detail_solidify(args.detail, solid_grid, args.smoothing_passes)
      vertices, faces = _cleanup_and_simplify_mesh(
          vertices, faces,
          target_faces=args.target_faces,
          no_cleanup=args.no_cleanup,
          keep_largest=args.keep_largest,
-+        solid_grid=resolve_solid_grid(args.solid_grid, hr_resolution),
++        solid_grid=solid_grid,
++        solidify_fn=solidify_fn,
 +        smoothing_passes=args.smoothing_passes,
      )
  
-     # === DINOv3 + NAF for texture conditioning ===
-@@ -149,8 +160,8 @@ def main():
-     print("\n=== Stage 4: Texture SLat ===", flush=True)
-     from trellmlx.models.pixal3d_flow import Pixal3DSLatFlowModel
- 
+-    # === DINOv3 + NAF for texture conditioning ===
+-    print("\n=== Loading DINOv3 + NAF ===", flush=True)
+-    from trellmlx.models.dinov3 import DINOv3ViT, load_dinov3_weights
+-    from trellmlx.models.naf import NAF as NAFModel
+-    from trellmlx.models.naf_loader import load_naf_weights
+-
+-    DINOV3_WEIGHTS = os.path.expanduser(
+-        "~/.cache/huggingface/hub/models--facebook--dinov3-vitl16-pretrain-lvd1689m/snapshots/"
+-    )
+-    if os.path.isdir(DINOV3_WEIGHTS):
+-        snapshots = [d for d in os.listdir(DINOV3_WEIGHTS) if not d.startswith(".")]
+-        if snapshots:
+-            DINOV3_WEIGHTS = os.path.join(DINOV3_WEIGHTS, snapshots[0])
+-
+-    dinov3 = DINOv3ViT()
+-    load_dinov3_weights(dinov3, DINOV3_WEIGHTS)
+-    naf = NAFModel()
+-    load_naf_weights(naf, os.path.join(os.path.dirname(__file__), "weights", "naf_release.safetensors"), verbose=False)
+-    print("  Loaded.", flush=True)
+-
+-    # === Stage 4: Texture SLat ===
+-    print("\n=== Stage 4: Texture SLat ===", flush=True)
+-    from trellmlx.models.pixal3d_flow import Pixal3DSLatFlowModel
+-
 -    TEX_SAMPLER = dict(steps=12, guidance_strength=1.0, guidance_rescale=0.0,
 -                       guidance_interval=(0.6, 0.9), rescale_t=3.0)
-+    TEX_SAMPLER = dict(steps=args.texture_steps, guidance_strength=args.texture_guidance,
-+                       guidance_rescale=0.0, guidance_interval=(0.6, 0.9), rescale_t=3.0)
+-
+-    tex_image_size = 1024
+-    tex_naf_size = 512
+-    tex_grid_resolution = hr_resolution // 16
+-    print(f"  Extracting proj features (tex, {tex_image_size}, grid={tex_grid_resolution}, NAF to {tex_naf_size})...", flush=True)
+-    tex_cond, tex_neg_cond = extract_proj_features(
+-        args.image, dinov3, grid_resolution=tex_grid_resolution, image_size=tex_image_size,
+-        camera_params=camera_params, no_rembg=args.no_rembg,
+-        use_naf_upsample=True, upsample_target_size=tex_naf_size, naf_model=naf,
+-    )
+-    tex_cond_sparse, tex_neg_cond_sparse = index_proj_by_coords(
+-        tex_cond, tex_neg_cond, quant_coords, grid_resolution=tex_grid_resolution,
+-    )
+-
+-    tex_flow = Pixal3DSLatFlowModel(
+-        in_channels=64, out_channels=32,
+-        model_channels=1536, num_heads=12,
+-        num_blocks=30, mlp_hidden=8192,
+-        context_channels=1024, proj_in_channels=2048,
+-    )
+-    load_weights(tex_flow, HF_PIXAL3D + "slat_flow_imgshape2tex_dit_1_3B_1024_bf16.safetensors", verbose=False)
+-
+-    shape_cond = _normalize_slat(hr_slat)
+-    mx.eval(shape_cond)
+-
+-    tex_noise = mx.random.normal((num_tokens, 32))
+-    t0 = time.perf_counter()
+-    tex_slat = flow_euler_sample(
+-        tex_flow, tex_noise, tex_cond_sparse, tex_neg_cond_sparse,
+-        verbose=False, coords=mx.array(hr_coords_3d),
+-        concat_cond=shape_cond,
+-        **TEX_SAMPLER,
+-    )
+-    mx.eval(tex_slat)
+-    print(f"  Sampled: {time.perf_counter()-t0:.1f}s ({num_tokens:,} tokens)", flush=True)
+-
+-    tex_slat = _denormalize_slat(tex_slat, mean=TEX_SLAT_MEAN, std=TEX_SLAT_STD)
+-    mx.eval(tex_slat)
+-
+-    cleanup_model(tex_flow)
+-    del tex_flow, tex_cond, tex_neg_cond, tex_cond_sparse, tex_neg_cond_sparse
+-    del dinov3, naf
+-    gc.collect()
+-    mx.metal.clear_cache()
+-
+-    # === Stage 5: Texture Decode ===
+-    print("\n=== Stage 5: Texture Decode ===", flush=True)
+-
+-    tex_dec_ckpt = HF_PIXAL3D + "tex_dec_next_dc_f16c32_fp16.safetensors"
+-    if not os.path.exists(tex_dec_ckpt):
+-        HF_4B = os.path.expanduser(
+-            "~/.cache/huggingface/hub/models--microsoft--TRELLIS.2-4B/"
+-            "snapshots/af44b45f2e35a493886929c6d786e563ec68364d/ckpts/"
++    if args.reuse_texture:
++        # texture.npz holds the decoded texture voxels, already mapped to [0, 1]
++        # (saved after the *0.5 + 0.5 in stage 5). The texture latent depends
++        # only on the global shape tokens, which the merge does not change, so
++        # stages 4 and 5 are skipped.
++        print("\n=== Texture: reusing checkpoint (stages 4-5 skipped) ===", flush=True)
++        tex_checkpoint = np.load(os.path.join(args.ckpt, "texture.npz"))
++        print(f"  texture.npz holds: {tex_checkpoint.files}", flush=True)
++        tex_np = tex_checkpoint["tex_out"]
++        tex_coords_np = tex_checkpoint["tex_coords"]
++    else:
++        # === DINOv3 + NAF for texture conditioning ===
++        print("\n=== Loading DINOv3 + NAF ===", flush=True)
++        from trellmlx.models.dinov3 import DINOv3ViT, load_dinov3_weights
++        from trellmlx.models.naf import NAF as NAFModel
++        from trellmlx.models.naf_loader import load_naf_weights
++
++        DINOV3_WEIGHTS = os.path.expanduser(
++            "~/.cache/huggingface/hub/models--facebook--dinov3-vitl16-pretrain-lvd1689m/snapshots/"
++        )
++        if os.path.isdir(DINOV3_WEIGHTS):
++            snapshots = [d for d in os.listdir(DINOV3_WEIGHTS) if not d.startswith(".")]
++            if snapshots:
++                DINOV3_WEIGHTS = os.path.join(DINOV3_WEIGHTS, snapshots[0])
++
++        dinov3 = DINOv3ViT()
++        load_dinov3_weights(dinov3, DINOV3_WEIGHTS)
++        naf = NAFModel()
++        load_naf_weights(naf, os.path.join(os.path.dirname(__file__), "weights", "naf_release.safetensors"), verbose=False)
++        print("  Loaded.", flush=True)
++
++        # === Stage 4: Texture SLat ===
++        print("\n=== Stage 4: Texture SLat ===", flush=True)
++        from trellmlx.models.pixal3d_flow import Pixal3DSLatFlowModel
++
++        TEX_SAMPLER = dict(steps=args.texture_steps, guidance_strength=args.texture_guidance,
++                           guidance_rescale=0.0, guidance_interval=(0.6, 0.9), rescale_t=3.0)
++
++        tex_image_size = 1024
++        tex_naf_size = 512
++        tex_grid_resolution = hr_resolution // 16
++        print(f"  Extracting proj features (tex, {tex_image_size}, grid={tex_grid_resolution}, NAF to {tex_naf_size})...", flush=True)
++        tex_cond, tex_neg_cond = extract_proj_features(
++            args.image, dinov3, grid_resolution=tex_grid_resolution, image_size=tex_image_size,
++            camera_params=camera_params, no_rembg=args.no_rembg,
++            use_naf_upsample=True, upsample_target_size=tex_naf_size, naf_model=naf,
++        )
++        tex_cond_sparse, tex_neg_cond_sparse = index_proj_by_coords(
++            tex_cond, tex_neg_cond, quant_coords, grid_resolution=tex_grid_resolution,
+         )
+-        tex_dec_ckpt = HF_4B + "tex_dec_next_dc_f16c32_fp16.safetensors"
  
-     tex_image_size = 1024
-     tex_naf_size = 512
+-    tex_decoder = SLatDecoder(out_channels=6, pred_subdiv=False)
+-    load_weights(tex_decoder, tex_dec_ckpt, verbose=False)
++        tex_flow = Pixal3DSLatFlowModel(
++            in_channels=64, out_channels=32,
++            model_channels=1536, num_heads=12,
++            num_blocks=30, mlp_hidden=8192,
++            context_channels=1024, proj_in_channels=2048,
++        )
++        load_weights(tex_flow, HF_PIXAL3D + "slat_flow_imgshape2tex_dit_1_3B_1024_bf16.safetensors", verbose=False)
++
++        shape_cond = _normalize_slat(hr_slat)
++        mx.eval(shape_cond)
++
++        tex_noise = mx.random.normal((num_tokens, 32))
++        t0 = time.perf_counter()
++        tex_slat = flow_euler_sample(
++            tex_flow, tex_noise, tex_cond_sparse, tex_neg_cond_sparse,
++            verbose=False, coords=mx.array(hr_coords_3d),
++            concat_cond=shape_cond,
++            **TEX_SAMPLER,
++        )
++        mx.eval(tex_slat)
++        print(f"  Sampled: {time.perf_counter()-t0:.1f}s ({num_tokens:,} tokens)", flush=True)
++
++        tex_slat = _denormalize_slat(tex_slat, mean=TEX_SLAT_MEAN, std=TEX_SLAT_STD)
++        mx.eval(tex_slat)
++
++        cleanup_model(tex_flow)
++        del tex_flow, tex_cond, tex_neg_cond, tex_cond_sparse, tex_neg_cond_sparse
++        del dinov3, naf
++        gc.collect()
++        mx.metal.clear_cache()
++
++        # === Stage 5: Texture Decode ===
++        print("\n=== Stage 5: Texture Decode ===", flush=True)
++
++        tex_dec_ckpt = HF_PIXAL3D + "tex_dec_next_dc_f16c32_fp16.safetensors"
++        if not os.path.exists(tex_dec_ckpt):
++            HF_4B = os.path.expanduser(
++                "~/.cache/huggingface/hub/models--microsoft--TRELLIS.2-4B/"
++                "snapshots/af44b45f2e35a493886929c6d786e563ec68364d/ckpts/"
++            )
++            tex_dec_ckpt = HF_4B + "tex_dec_next_dc_f16c32_fp16.safetensors"
++
++        tex_decoder = SLatDecoder(out_channels=6, pred_subdiv=False)
++        load_weights(tex_decoder, tex_dec_ckpt, verbose=False)
++
++        t0 = time.perf_counter()
++        tex_out, tex_coords = tex_decoder(
++            tex_slat, mx.array(quant_coords), guide_subs=shape_subs,
++        )
++        mx.eval(tex_out)
++        tex_out = tex_out * 0.5 + 0.5
++        mx.eval(tex_out)
++        print(f"  Decoded: {time.perf_counter()-t0:.1f}s ({tex_out.shape[0]:,} voxels)", flush=True)
+ 
+-    t0 = time.perf_counter()
+-    tex_out, tex_coords = tex_decoder(
+-        tex_slat, mx.array(quant_coords), guide_subs=shape_subs,
+-    )
+-    mx.eval(tex_out)
+-    tex_out = tex_out * 0.5 + 0.5
+-    mx.eval(tex_out)
+-    print(f"  Decoded: {time.perf_counter()-t0:.1f}s ({tex_out.shape[0]:,} voxels)", flush=True)
++        cleanup_model(tex_decoder)
++        del tex_decoder
++        gc.collect()
++        mx.metal.clear_cache()
+ 
+-    cleanup_model(tex_decoder)
+-    del tex_decoder
+-    gc.collect()
+-    mx.metal.clear_cache()
++        tex_np = np.array(tex_out)
++        tex_coords_np = np.array(tex_coords)
+ 
+     # === Stage 6: Texture Bake + GLB ===
+     print("\n=== Stage 6: Texture Bake + GLB ===", flush=True)
+@@ -230,8 +290,7 @@ def main():
+     import trimesh
+     from trimesh.visual.material import PBRMaterial
+ 
+-    tex_np = np.array(tex_out)
+-    tex_coords_spatial = np.array(tex_coords)[:, 1:4]
++    tex_coords_spatial = tex_coords_np[:, 1:4]
+ 
+     t0 = time.perf_counter()
+     uv_verts, uv_faces, uvs, vmapping = uv_unwrap(vertices, faces)
+@@ -267,6 +326,13 @@ def main():
+     )
+ 
+     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
++    if args.detail and os.path.exists(args.output):
++        # Keep the first model only: later refinements re-merge from the same raw mesh.
++        backup = os.path.join(os.path.dirname(os.path.abspath(args.output)), "model_before_detail.glb")
++        if not os.path.exists(backup):
++            import shutil
++            shutil.copy2(args.output, backup)
++            print(f"  Backed up previous model: {backup}", flush=True)
+     textured_mesh.export(args.output)
+     peak_mem = mx.metal.get_peak_memory() / 1e9
+     print(f"\n  Saved: {args.output}")
