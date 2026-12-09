@@ -72,7 +72,7 @@ describe('Sculptor', () => {
     mockApi(readySetup)
     render(<App />)
 
-    expect(await screen.findByRole('heading', { name: 'Make it tangible.' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: /Generate model/i })).toBeInTheDocument()
     await waitFor(() => expect(screen.getByRole('button', { name: /generate model/i })).toBeDisabled())
     expect(screen.getByLabelText(/Shape resolution/)).toHaveValue('1024')
   })

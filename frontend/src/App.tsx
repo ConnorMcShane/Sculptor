@@ -468,11 +468,6 @@ function App() {
 
         {page === 'studio' && (
           <main className="workbench">
-            <section className="section-heading">
-              <p className="eyebrow">IMAGE TO OBJECT</p>
-              <h1>Make it tangible.</h1>
-              <p>One image in. One textured model out.</p>
-            </section>
             <div className="input-rail">
               <UploadPanel
                 sourceJob={selectedJob}
