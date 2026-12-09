@@ -21,6 +21,10 @@ if [[ ! -f "$ENGINE_ROOT/generate_pixal3d.py" ]]; then
   mkdir -p "$(dirname "$ENGINE_ROOT")"
   git clone https://github.com/lyonsno/pixal3d-mlx.git "$ENGINE_ROOT"
 fi
+# A shallow or older clone may not hold the pinned commit yet.
+if ! git -C "$ENGINE_ROOT" cat-file -e "$ENGINE_COMMIT^{commit}" 2>/dev/null; then
+  git -C "$ENGINE_ROOT" fetch --quiet --depth 1 origin "$ENGINE_COMMIT"
+fi
 git -C "$ENGINE_ROOT" checkout --quiet "$ENGINE_COMMIT"
 
 if git -C "$ENGINE_ROOT" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
