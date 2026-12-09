@@ -985,11 +985,12 @@ function SettingsPanel({
         <select
           id="solid-grid"
           value={settings.solid_grid}
-          onChange={(event) => updateSetting('solid_grid', Number(event.target.value) as -1 | 0 | 512 | 768)}
+          onChange={(event) => updateSetting('solid_grid', Number(event.target.value) as -1 | 0 | 512 | 768 | 1024)}
         >
           <option value={0}>Auto · match resolution, max 768</option>
           <option value={512}>512 · faster</option>
           <option value={768}>768 · finer detail</option>
+          <option value={1024}>1024 · finest, slowest, most memory</option>
           <option value={-1}>Off · raw surface, not watertight</option>
         </select>
         <label className="field-label" htmlFor="smoothing-passes">

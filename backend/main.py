@@ -80,7 +80,7 @@ class GenerationSettings(BaseModel):
     # Taubin passes on the rebuilt surface. More is smoother but softens small detail.
     smoothing_passes: int = Field(default=6, ge=0, le=40)
     # Watertight rebuild grid: 0 = automatic (match resolution, max 768), -1 = off, else explicit.
-    solid_grid: Literal[-1, 0, 512, 768] = 768
+    solid_grid: Literal[-1, 0, 512, 768, 1024] = 768
 
 
 def _now() -> str:

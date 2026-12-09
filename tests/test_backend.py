@@ -131,6 +131,9 @@ def test_mesh_flags_follow_settings_and_fall_back_for_old_jobs() -> None:
         "--smoothing-passes", "0", "--solid-grid", "0",
     ]
     assert main._mesh_flags({"smoothing_passes": 10, "solid_grid": 0}) == ["--smoothing-passes", "10"]
+    assert main._mesh_flags({"smoothing_passes": 6, "solid_grid": 1024}) == [
+        "--smoothing-passes", "6", "--solid-grid", "1024",
+    ]
     assert main._mesh_flags({}) == ["--smoothing-passes", "10"]
 
 

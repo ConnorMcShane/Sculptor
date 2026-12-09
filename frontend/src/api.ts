@@ -49,7 +49,7 @@ export type GenerationSettings = {
   keep_largest: boolean
   save_checkpoints: boolean
   smoothing_passes: number
-  solid_grid: -1 | 0 | 512 | 768
+  solid_grid: -1 | 0 | 512 | 768 | 1024
 }
 
 export type GenerationJob = {
