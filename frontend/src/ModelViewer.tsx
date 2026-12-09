@@ -73,9 +73,10 @@ function LoadedModel({
   useEffect(() => onStats(stats), [onStats, stats])
   useEffect(() => {
     const position: Record<CameraView, [number, number, number]> = {
-      front: [0, 0.4, 3.2],
+      // Generated models face -Z, so the front camera sits on the -Z side.
+      front: [0, 0.4, -3.2],
       side: [3.2, 0.4, 0],
-      rear: [0, 0.4, -3.2],
+      rear: [0, 0.4, 3.2],
     }
     camera.position.set(...position[view])
     controls.current?.target.set(0, 0, 0)
