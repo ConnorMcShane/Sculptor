@@ -46,7 +46,7 @@ function mockApi(setup: SetupStatus) {
   }))
 }
 
-describe('Pixal3D Studio', () => {
+describe('Sculptor', () => {
   beforeEach(() => {
     const values = new Map<string, string>()
     vi.stubGlobal('localStorage', {

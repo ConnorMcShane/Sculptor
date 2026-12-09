@@ -355,7 +355,7 @@ function App() {
             <Box size={20} strokeWidth={2.2} />
           </div>
           <div>
-            <span className="brand-name">Next Dimension</span>
+            <span className="brand-name">Sculptor</span>
             <span className="brand-caption">LOCAL 3D STUDIO</span>
           </div>
         </div>
@@ -426,7 +426,7 @@ function App() {
             <div className="brand-mark">
               <Box size={18} />
             </div>
-            <b>Next Dimension</b>
+            <b>Sculptor</b>
           </div>
           <div className="breadcrumb">
             <span>Workspace</span>
@@ -1412,7 +1412,7 @@ function SetupScreen({
             <Box size={20} />
           </div>
           <div>
-            <span className="brand-name">Next Dimension</span>
+            <span className="brand-name">Sculptor</span>
             <span className="brand-caption">LOCAL 3D STUDIO</span>
           </div>
         </div>

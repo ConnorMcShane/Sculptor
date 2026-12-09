@@ -1,10 +1,10 @@
-# Next Dimension
+# Sculptor
 
 **Turn a single image into a print-ready 3D model, entirely on your Mac.**
 
-Next Dimension is a local studio for image-to-3D generation on Apple Silicon. Drop in a picture, optionally crop it, and the app produces a textured GLB and a closed, watertight mesh you can export as STL for 3D printing. Inference runs on-device with [Pixal3D-MLX](https://github.com/lyonsno/pixal3d-mlx) on MLX/Metal, so nothing is uploaded to a cloud service.
+Sculptor is a local studio for image-to-3D generation on Apple Silicon. Drop in a picture, optionally crop it, and the app produces a textured GLB and a closed, watertight mesh you can export as STL for 3D printing. Inference runs on-device with [Pixal3D-MLX](https://github.com/lyonsno/pixal3d-mlx) on MLX/Metal, so nothing is uploaded to a cloud service.
 
-![Next Dimension studio, dark theme](docs/screenshots/studio-dark.png)
+![Sculptor studio, dark theme](docs/screenshots/studio-dark.png)
 
 ## Features
 
@@ -32,8 +32,8 @@ Next Dimension is a local studio for image-to-3D generation on Apple Silicon. Dr
 ## Quick start
 
 ```bash
-git clone https://github.com/ConnorMcShane/next-dimension.git
-cd next-dimension
+git clone https://github.com/ConnorMcShane/Sculptor.git
+cd Sculptor
 ./start.sh
 ```
 
@@ -69,11 +69,13 @@ Generations are stored in:
 ~/Library/Application Support/Pixal3D Studio/generations/
 ```
 
+The folder keeps its original name so existing generations still load. Set `PIXAL3D_STUDIO_HOME` to use another location.
+
 Hugging Face model files stay in the standard `~/.cache/huggingface/hub` cache.
 
 ## How the solid rebuild works
 
-The upstream dual-grid extractor produces a surface that often has open boundaries and non-manifold edges, which is why hair and thin features can look shredded when simplified. Next Dimension rebuilds the mesh before simplifying it (`engine/pixal3d-mlx/trellmlx/solid_mesh.py`):
+The upstream dual-grid extractor produces a surface that often has open boundaries and non-manifold edges, which is why hair and thin features can look shredded when simplified. Sculptor rebuilds the mesh before simplifying it (`engine/pixal3d-mlx/trellmlx/solid_mesh.py`):
 
 1. Open boundary loops are capped.
 2. The surface is voxelized on the watertight grid and sealed morphologically.

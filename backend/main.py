@@ -58,7 +58,7 @@ SETUP_STATE_PATH = DATA_ROOT / "setup-state.json"
 SETUP_LOCK = threading.Lock()
 SETUP_PROCESS: subprocess.Popen[bytes] | None = None
 
-app = FastAPI(title="Pixal3D Studio", docs_url=None, redoc_url=None)
+app = FastAPI(title="Sculptor", docs_url=None, redoc_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],

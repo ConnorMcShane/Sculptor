@@ -63,7 +63,7 @@ printf '%s\n' "$SERVER_PID" > "$PID_FILE"
 
 if curl --fail --silent --show-error --retry 8 --retry-connrefused --retry-delay 1 \
   --max-time 2 "http://127.0.0.1:$PORT/" >/dev/null; then
-  printf 'Pixal3D Studio is ready at http://localhost:%s\n' "$PORT"
+  printf 'Sculptor is ready at http://localhost:%s\n' "$PORT"
   printf 'Logs: %s/.runtime/server.log\n' "$ROOT"
 else
   printf 'Studio process started, but did not answer yet. Check %s/.runtime/server.log\n' "$ROOT" >&2
