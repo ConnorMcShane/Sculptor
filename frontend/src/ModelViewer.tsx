@@ -71,26 +71,29 @@ function LoadedModel({
   }, [object])
 
   useEffect(() => onStats(stats), [onStats, stats])
+  const height = stats.dimensions[1]
   useEffect(() => {
+    // The model rests on y = 0 (Center top), so orbit around its middle height.
+    const mid = height / 2
     const position: Record<CameraView, [number, number, number]> = {
       // Generated models face -Z, so the front camera sits on the -Z side.
-      front: [0, 0.4, -3.2],
-      side: [3.2, 0.4, 0],
-      rear: [0, 0.4, 3.2],
+      front: [0, mid + 0.4, -3.2],
+      side: [3.2, mid + 0.4, 0],
+      rear: [0, mid + 0.4, 3.2],
     }
     camera.position.set(...position[view])
-    controls.current?.target.set(0, 0, 0)
+    controls.current?.target.set(0, mid, 0)
     controls.current?.update()
-  }, [camera, view])
+  }, [camera, view, height])
 
   return (
     <>
       <ambientLight intensity={light === 'balanced' ? 1.15 : 0.8} color={lightColors[light]} />
       <directionalLight position={[4, 6, 5]} intensity={3.2} color="#fff6e8" />
       <directionalLight position={[-4, 2, -3]} intensity={1.5} color={lightColors[light]} />
-      <gridHelper args={[5, 25, '#42484a', '#303638']} position={[0, -0.02, 0]} />
+      <gridHelper args={[5, 25, '#42484a', '#303638']} position={[0, -0.001, 0]} />
       <Bounds fit clip observe margin={1.35}>
-        <Center>
+        <Center top>
           <primitive object={object} />
         </Center>
       </Bounds>
@@ -110,7 +113,7 @@ function ParseState() {
 export function ModelViewer(props: ModelViewerProps) {
   return (
     <Canvas
-      camera={{ position: [0, 0.4, 3.2], fov: 36, near: 0.01, far: 100 }}
+      camera={{ position: [0, 0.4, -3.2], fov: 36, near: 0.01, far: 100 }}
       dpr={[1, 1.8]}
       gl={{ antialias: true, alpha: false, powerPreference: 'high-performance' }}
       style={{ background: props.background }}
