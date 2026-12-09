@@ -19,6 +19,10 @@ Sculptor is a local studio for image-to-3D generation on Apple Silicon. Drop in 
 
 ![Advanced generation settings beside the source image and viewer](docs/screenshots/settings.png)
 
+Another example, a 1024-resolution generation with the 768 watertight grid and 6 smoothing passes, viewed from the back:
+
+![Viewer showing a generated Santa model](docs/screenshots/santa-render.png)
+
 ## Requirements
 
 - Apple Silicon Mac running macOS 14 or newer
