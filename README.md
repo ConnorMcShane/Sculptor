@@ -87,6 +87,18 @@ The upstream dual-grid extractor produces a surface that often has open boundari
 
 The result is a closed solid suitable for slicing. Set the watertight grid to *Off* to skip this step.
 
+## Refining a region
+
+A face in a full-body photo covers only a small part of the image, so it gets few of the model's pixels and comes out soft. *Refine a region*, on the source image card of a completed generation, rebuilds a box you draw (usually the face) on its own and blends it into the model.
+
+- **What it improves:** likeness and shape in that area, such as eyes, smile and cheeks. It does not raise the grid resolution of the whole model.
+- **How long:** about 25 minutes on a 16 GB Apple Silicon Mac (about 16 minutes for the region, 6 minutes to merge and re-bake). Nothing else can run meanwhile.
+- **How it works:** the box is re-rendered as if a camera were aimed straight at it, reconstructed, aligned to the full model, and merged into its solid. Its colour is blended in and matched to the rest of the model.
+- **Your previous model** is kept as `model_before_detail.glb` in the generation folder. If a refinement fails or is cancelled, the current model is left unchanged.
+- **One region at a time:** a new refinement replaces the previous one rather than adding to it.
+
+Keep the box snug around the feature. Each side must be at least 32 px, and it may cover at most 80% of the image.
+
 ## Testing
 
 ```bash

@@ -1,7 +1,11 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
-import type { SetupStatus } from './api'
+import type { GenerationJob, SetupStatus } from './api'
+
+vi.mock('./ModelViewer', () => ({
+  ModelViewer: ({ url }: { url: string }) => <div data-testid="viewer" data-url={url} />,
+}))
 
 const incompleteSetup: SetupStatus = {
   ready: false,
@@ -105,5 +109,66 @@ describe('Sculptor', () => {
     fireEvent.change(passes, { target: { value: '45' } })
     fireEvent.blur(passes)
     expect(passes).toHaveValue(40)
+  })
+
+  describe('region refinement', () => {
+    const job = {
+      id: '11111111-1111-1111-1111-111111111111', status: 'completed', stage: 'Complete',
+      created_at: '2026-12-01T00:00:00Z', duration_seconds: 900, original_name: 'angel.png',
+      image: { width: 1000, height: 500, size_bytes: 1000, format: 'PNG' },
+      settings: {}, error: null, logs: [], memory_bytes: null, has_model: true, can_resume: false,
+      model_version: 111, has_previous_model: false, detail: null,
+    } as unknown as GenerationJob
+
+    function mockJobs(current: () => GenerationJob, posts: { url: string; body: unknown }[]) {
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (init?.method === 'POST') {
+          posts.push({ url, body: JSON.parse(String(init.body)) })
+          return new Response(JSON.stringify({ ...current(), status: 'running', stage: 'Preparing region' }), { status: 200 })
+        }
+        const body = url.endsWith('/api/status') ? readySetup
+          : url.endsWith('/api/jobs') ? [current()]
+            : { status: 'idle', logs: [] }
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }))
+    }
+
+    it('posts the selected box from the source card', async () => {
+      const posts: { url: string; body: unknown }[] = []
+      mockJobs(() => job, posts)
+      render(<App />)
+
+      fireEvent.click(await screen.findByRole('button', { name: /Refine a region/ }))
+      const dialog = screen.getByRole('dialog', { name: 'Select a region' })
+      const img = dialog.querySelector('img') as HTMLImageElement
+      expect(img.getAttribute('src')).toBe(`/api/jobs/${job.id}/original`)
+      Object.defineProperty(img, 'naturalWidth', { value: 1000 })
+      Object.defineProperty(img, 'naturalHeight', { value: 500 })
+      fireEvent.load(img)
+      fireEvent.click(screen.getByRole('button', { name: 'Refine this region' }))
+
+      await waitFor(() => expect(posts).toHaveLength(1))
+      expect(posts[0]).toEqual({
+        url: `/api/jobs/${job.id}/detail`,
+        body: { box: [417, 167, 584, 334], resolution: 512 },
+      })
+      expect(await screen.findByText('Preparing region')).toBeInTheDocument()
+    })
+
+    it('reloads the viewer when the model version changes', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      let current = job
+      mockJobs(() => current, [])
+      render(<App />)
+
+      const viewer = await screen.findByTestId('viewer')
+      expect(viewer.dataset.url).toBe(`/api/jobs/${job.id}/download?v=111`)
+      current = { ...job, model_version: 222 }
+      await vi.advanceTimersByTimeAsync(5200)
+      await waitFor(() =>
+        expect(screen.getByTestId('viewer').dataset.url).toBe(`/api/jobs/${job.id}/download?v=222`))
+      vi.useRealTimers()
+    })
   })
 })

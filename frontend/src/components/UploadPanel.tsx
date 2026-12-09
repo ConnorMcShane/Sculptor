@@ -4,15 +4,23 @@ import {
   CircleCheck,
   ImagePlus,
   RotateCcw,
+  ScanFace,
   Upload,
   X,
 } from 'lucide-react'
 import type { GenerationJob } from '../api'
 import { formatBytes } from '../format'
 
+// Measured on a 16 GB M-series Mac: about 16 min for the region, 6 min to merge.
+export const REFINE_TOOLTIP =
+  'Reconstructs the selected area on its own and blends it into the model. ' +
+  'Improves likeness in that area; takes about 25 minutes.'
+
 export function UploadPanel({
   sourceJob,
   onReuse,
+  onRefine,
+  refineDisabled = false,
   file,
   imageUrl,
   imageMetadata,
@@ -42,6 +50,9 @@ export function UploadPanel({
   isCropped: boolean
   sourceJob: GenerationJob | null
   onReuse: () => void
+  /** Opens the region selector; offered on a completed generation with checkpoints. */
+  onRefine?: () => void
+  refineDisabled?: boolean
 }) {
   if (sourceJob) {
     // Viewing a past render: show the image that produced it, read-only.
@@ -64,6 +75,24 @@ export function UploadPanel({
         <div className="upload-meta">
           <CircleCheck size={14} /> Showing the source for the selected generation
         </div>
+        {onRefine && sourceJob.status === 'completed' && sourceJob.has_model && (
+          <div className="refine-row">
+            <button
+              className="button button-secondary button-small"
+              disabled={refineDisabled}
+              onClick={onRefine}
+              title={REFINE_TOOLTIP}
+            >
+              <ScanFace size={14} /> Refine a region
+            </button>
+            {sourceJob.detail && (
+              <span>
+                Refined {Math.round(sourceJob.detail.box[2] - sourceJob.detail.box[0])} ×{' '}
+                {Math.round(sourceJob.detail.box[3] - sourceJob.detail.box[1])} px region
+              </span>
+            )}
+          </div>
+        )}
       </section>
     )
   }

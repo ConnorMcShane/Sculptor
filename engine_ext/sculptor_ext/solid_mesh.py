@@ -18,6 +18,7 @@ probing the enclosed volume on a coarse grid, not by checking watertightness.
 """
 
 import time
+from dataclasses import dataclass
 
 import numpy as np
 import scipy.sparse as sparse
@@ -62,6 +63,76 @@ _NEXT_GROWTH = 0.10
 _FULL_GRID_SHARE = 0.5
 
 
+@dataclass
+class SolidGrid:
+    """A closed solid on a voxel grid: the boolean volume, its origin, voxel pitch and seal radius."""
+
+    solid: np.ndarray
+    origin: np.ndarray
+    pitch: float
+    seal: int
+
+
+def solidify_grid(
+    vertices,
+    faces,
+    grid_res=512,
+    *,
+    seal_voxels=None,
+    min_component_fraction=0.001,
+    log=print,
+):
+    """Voxelize the raw surface and return its enclosed solid (see solidify_mesh)."""
+    vertices = np.asarray(vertices, dtype=np.float64)
+    faces = np.asarray(faces, dtype=np.int64)
+    if len(faces) == 0:
+        raise ValueError("solidify_mesh needs at least one triangle")
+
+    vertices, faces = _cap_open_boundaries(vertices, faces, log)
+    if seal_voxels is None:
+        candidates, probe_volume = _probe_seal(vertices, faces, grid_res, log)
+    else:
+        candidates, probe_volume = [int(seal_voxels)], None
+
+    grid = _SurfaceGrid(vertices, faces, grid_res, max(candidates))
+    for attempt, seal in enumerate(candidates):
+        solid = _close_and_fill(grid.surface, seal, min_component_fraction, log)
+        volume = float(solid.sum()) * grid.pitch ** 3
+        last = attempt == len(candidates) - 1
+        if probe_volume is None or volume >= _FULL_GRID_SHARE * probe_volume or last:
+            break
+        log(
+            f"  Seal {seal} voxels left a hollow skin at {grid_res}^3 "
+            f"({volume / probe_volume:.0%} of the probed volume); widening"
+        )
+        del solid
+    del grid.surface
+    return SolidGrid(solid=solid, origin=grid.origin, pitch=grid.pitch, seal=seal)
+
+
+def blur_solid(solid, sigma):
+    """The solid as a float32 field, Gaussian-blurred by sigma voxels when sigma > 0."""
+    field = solid.astype(np.float32)
+    if sigma > 0:
+        field = ndimage.gaussian_filter(field, sigma)
+    return field
+
+
+def surface_from_field(field, origin, pitch, taubin_iterations):
+    """Marching cubes at level 0.5, outward orientation, then Taubin smoothing."""
+    mc_vertices, mc_faces, _, _ = measure.marching_cubes(
+        field, level=0.5, spacing=(pitch, pitch, pitch), allow_degenerate=False,
+    )
+    mc_vertices = mc_vertices + origin
+
+    mesh = trimesh.Trimesh(vertices=mc_vertices, faces=mc_faces, process=True)
+    if mesh.volume < 0:
+        mesh.invert()
+    if taubin_iterations > 0:
+        trimesh.smoothing.filter_taubin(mesh, lamb=0.5, nu=0.53, iterations=taubin_iterations)
+    return mesh
+
+
 def solidify_mesh(
     vertices,
     faces,
@@ -90,35 +161,15 @@ def solidify_mesh(
         taubin_iterations: Taubin smoothing passes on the extracted surface.
         log: callable for progress lines.
     """
-    vertices = np.asarray(vertices, dtype=np.float64)
-    faces = np.asarray(faces, dtype=np.int64)
-    if len(faces) == 0:
-        raise ValueError("solidify_mesh needs at least one triangle")
-
-    vertices, faces = _cap_open_boundaries(vertices, faces, log)
-    if seal_voxels is None:
-        candidates, probe_volume = _probe_seal(vertices, faces, grid_res, log)
-    else:
-        candidates, probe_volume = [int(seal_voxels)], None
-
-    grid = _SurfaceGrid(vertices, faces, grid_res, max(candidates))
-    for attempt, seal in enumerate(candidates):
-        solid = _close_and_fill(grid.surface, seal, min_component_fraction, log)
-        volume = float(solid.sum()) * grid.pitch ** 3
-        last = attempt == len(candidates) - 1
-        if probe_volume is None or volume >= _FULL_GRID_SHARE * probe_volume or last:
-            break
-        log(
-            f"  Seal {seal} voxels left a hollow skin at {grid_res}^3 "
-            f"({volume / probe_volume:.0%} of the probed volume); widening"
-        )
-        del solid
-    del grid.surface
-
-    mesh = _extract_surface(solid, grid.origin, grid.pitch, smooth_sigma, taubin_iterations)
-    del solid
+    grid = solidify_grid(
+        vertices, faces, grid_res,
+        seal_voxels=seal_voxels, min_component_fraction=min_component_fraction, log=log,
+    )
+    mesh = surface_from_field(
+        blur_solid(grid.solid, smooth_sigma), grid.origin, grid.pitch, taubin_iterations,
+    )
     log(
-        f"  Solidified at {grid_res}^3 with seal {seal}: {len(mesh.vertices):,}V {len(mesh.faces):,}F "
+        f"  Solidified at {grid_res}^3 with seal {grid.seal}: {len(mesh.vertices):,}V {len(mesh.faces):,}F "
         f"watertight={mesh.is_watertight} winding={mesh.is_winding_consistent}"
     )
     return np.asarray(mesh.vertices, dtype=np.float64), np.asarray(mesh.faces, dtype=np.int64)
@@ -210,26 +261,6 @@ def _close_and_fill(surface, seal, min_component_fraction, log):
     if min_component_fraction > 0:
         solid = _drop_small_bodies(solid, min_component_fraction, log)
     return solid
-
-
-def _extract_surface(solid, origin, pitch, smooth_sigma, taubin_iterations):
-    """Marching cubes on the (optionally blurred) solid, oriented outward and smoothed."""
-    field = solid.astype(np.float32)
-    if smooth_sigma > 0:
-        field = ndimage.gaussian_filter(field, smooth_sigma)
-
-    mc_vertices, mc_faces, _, _ = measure.marching_cubes(
-        field, level=0.5, spacing=(pitch, pitch, pitch), allow_degenerate=False,
-    )
-    del field
-    mc_vertices = mc_vertices + origin
-
-    mesh = trimesh.Trimesh(vertices=mc_vertices, faces=mc_faces, process=True)
-    if mesh.volume < 0:
-        mesh.invert()
-    if taubin_iterations > 0:
-        trimesh.smoothing.filter_taubin(mesh, lamb=0.5, nu=0.53, iterations=taubin_iterations)
-    return mesh
 
 
 def _cap_open_boundaries(vertices, faces, log):

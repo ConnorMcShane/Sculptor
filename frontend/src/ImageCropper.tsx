@@ -13,15 +13,23 @@ const ASPECTS: Record<Aspect, number | null> = {
   '4:5': 4 / 5,
 }
 const MIN_SIZE = 64
+// The backend refuses a region covering more than this share of the image.
+const MAX_SELECT_SHARE = 0.8
+
+export type Box = [number, number, number, number]
 
 type Props = {
   src: string
   fileName: string
   onCancel: () => void
-  onApply: (file: File) => void
+  onApply?: (file: File) => void
+  /** 'crop' returns a cropped file; 'select' returns the box in natural image pixels. */
+  mode?: 'crop' | 'select'
+  onSelect?: (box: Box) => void
 }
 
-export function ImageCropper({ src, fileName, onCancel, onApply }: Props) {
+export function ImageCropper({ src, fileName, onCancel, onApply, mode = 'crop', onSelect }: Props) {
+  const selecting = mode === 'select'
   const imageRef = useRef<HTMLImageElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null)
@@ -52,17 +60,26 @@ export function ImageCropper({ src, fileName, onCancel, onApply }: Props) {
     return clampRect({ x: (bounds.w - w) / 2, y: (bounds.h - h) / 2, w, h }, bounds)
   }
 
+  // A selection starts as a centred box a third of the shorter side; a crop starts as the whole image.
+  function initialRect(a: number | null, bounds: { w: number; h: number }): Rect {
+    if (!selecting) return fitAspect(a, bounds)
+    const side = Math.min(bounds.w, bounds.h) / 3
+    const w = a === null ? side : side * Math.min(a, 1)
+    const h = a === null ? side : w / a
+    return clampRect({ x: (bounds.w - w) / 2, y: (bounds.h - h) / 2, w, h }, bounds)
+  }
+
   function onLoad() {
     const img = imageRef.current
     if (!img) return
     const bounds = { w: img.naturalWidth, h: img.naturalHeight }
     setNatural(bounds)
-    setRect(fitAspect(ASPECTS.free, bounds))
+    setRect(initialRect(ASPECTS.free, bounds))
   }
 
   function chooseAspect(next: Aspect) {
     setAspect(next)
-    if (natural) setRect(fitAspect(ASPECTS[next], natural))
+    if (natural) setRect(initialRect(ASPECTS[next], natural))
   }
 
   function resize(start: Rect, handle: Handle, dx: number, dy: number, bounds: { w: number; h: number }): Rect {
@@ -131,9 +148,15 @@ export function ImageCropper({ src, fileName, onCancel, onApply }: Props) {
     setRect(clampRect({ ...rect, [key]: value }, natural))
   }
 
+  const tooLarge = selecting && !!rect && !!natural && rect.w * rect.h > MAX_SELECT_SHARE * natural.w * natural.h
+
   async function apply() {
     const img = imageRef.current
     if (!rect || !img) return
+    if (selecting) {
+      if (!tooLarge) onSelect?.([rect.x, rect.y, rect.x + rect.w, rect.y + rect.h])
+      return
+    }
     setBusy(true)
     setError(null)
     try {
@@ -146,7 +169,7 @@ export function ImageCropper({ src, fileName, onCancel, onApply }: Props) {
       const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
       if (!blob) throw new Error('Could not encode the cropped image.')
       const base = fileName.replace(/\.[^.]+$/, '')
-      onApply(new File([blob], `${base}-crop.png`, { type: 'image/png' }))
+      onApply?.(new File([blob], `${base}-crop.png`, { type: 'image/png' }))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Crop failed.')
     } finally {
@@ -158,11 +181,15 @@ export function ImageCropper({ src, fileName, onCancel, onApply }: Props) {
   const scaleY = natural ? 100 / natural.h : 0
 
   return (
-    <div className="crop-backdrop" role="dialog" aria-modal="true" aria-label="Crop image">
+    <div className="crop-backdrop" role="dialog" aria-modal="true" aria-label={selecting ? 'Select a region' : 'Crop image'}>
       <div className="crop-dialog">
         <header>
-          <b>Crop image</b>
-          <span>Drag the box or its corners. Faces read best when they fill more of the frame.</span>
+          <b>{selecting ? 'Select a region to refine' : 'Crop image'}</b>
+          <span>
+            {selecting
+              ? 'Box the area to rebuild in more detail, such as a face. Keep it snug around the feature.'
+              : 'Drag the box or its corners. Faces read best when they fill more of the frame.'}
+          </span>
         </header>
         <div className="crop-stage-wrap">
           <div
@@ -227,15 +254,16 @@ export function ImageCropper({ src, fileName, onCancel, onApply }: Props) {
           </div>
         )}
         {error && <p className="field-error">{error}</p>}
+        {tooLarge && <p className="field-error">Choose a smaller region: at most 80% of the image.</p>}
         <footer>
-          <button className="button" onClick={() => natural && setRect(fitAspect(ASPECTS[aspect], natural))}>
+          <button className="button" onClick={() => natural && setRect(initialRect(ASPECTS[aspect], natural))}>
             Reset box
           </button>
           <button className="button" onClick={onCancel}>
             Cancel
           </button>
-          <button className="button button-primary" disabled={!rect || busy} onClick={apply}>
-            {busy ? 'Cropping…' : 'Apply crop'}
+          <button className="button button-primary" disabled={!rect || busy || tooLarge} onClick={apply}>
+            {selecting ? 'Refine this region' : busy ? 'Cropping…' : 'Apply crop'}
           </button>
         </footer>
       </div>

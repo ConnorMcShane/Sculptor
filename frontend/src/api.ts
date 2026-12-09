@@ -72,6 +72,10 @@ export type GenerationJob = {
   memory_bytes: number | null
   has_model: boolean
   can_resume: boolean
+  /** Changes whenever model.glb is rewritten; use it to bust the viewer's cache. */
+  model_version: number | null
+  has_previous_model: boolean
+  detail: { box: [number, number, number, number]; resolution: 512 | 1024 } | null
 }
 
 export type SetupProgress = {
@@ -128,6 +132,12 @@ export const api = {
   },
   cancel: (id: string) => request<GenerationJob>(`/jobs/${id}/cancel`, { method: 'POST' }),
   resume: (id: string) => request<GenerationJob>(`/jobs/${id}/resume`, { method: 'POST' }),
+  refineRegion: (id: string, box: [number, number, number, number], resolution: 512 | 1024 = 512) =>
+    request<GenerationJob>(`/jobs/${id}/detail`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ box, resolution }),
+    }),
   remove: (id: string) => request<{ deleted: boolean }>(`/jobs/${id}`, { method: 'DELETE' }),
   convertStl: (id: string) => request<{ download_url: string; diagnostics: MeshDiagnostics }>(
     `/jobs/${id}/stl`, { method: 'POST' },
