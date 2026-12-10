@@ -42,9 +42,20 @@ Model: `mlx-community/Qwen3.5-9B-4bit`. Load time 3.0 s.
   | the right wing | [550, 285, 715, 655] | [521, 280, 684, 677] | 0.65 | yes |
 
   3 of 3 pass, peak RSS 4.23 GB. Bar: 2 of 3 under 10 GB. **Passed.**
-  Caveats: the truth boxes were drawn by eye from one image; the hands are not
-  visible in this view and are **not yet tested**. The source photo was not used
-  for this gate.
+  Caveats: the boxes were drawn by eye from one image. The three results above
+  were on the **back** of the angel, which is the wrong side for this part list.
+
+- **Vision, front view (the model's real front, `angel_neg_front.png`, thinking off):**
+
+  | Part | Predicted box (0–1000) | Hand-drawn truth | IoU | Pass (centre in box, or IoU ≥ 0.3) |
+  | --- | --- | --- | --- | --- |
+  | the head | [435, 175, 565, 335] | [449, 195, 540, 332] | 0.60 | yes |
+  | the left wing | [340, 285, 485, 650] | [332, 299, 462, 651] | 0.77 | yes |
+  | the right wing | [566, 305, 700, 645] | [540, 299, 671, 651] | 0.64 | yes |
+  | the hands | [455, 355, 545, 435] | [462, 391, 514, 449] | 0.29 | yes (centre only) |
+
+  4 of 4 pass, peak RSS 4.24 GB. The hands pass only on the centre rule, and
+  their IoU is low, so treat that result as weak.
 
 ### Headless renderer (moderngl 5.13.0)
 
@@ -52,12 +63,42 @@ Model: `mlx-community/Qwen3.5-9B-4bit`. Load time 3.0 s.
 - Lambert-shaded front and right views at 768² in 0.08 s for both.
 - Depth read-back works with a depth *texture* (a depth renderbuffer cannot be
   read). On a 256² test render of the angel, 10,627 of 65,536 pixels hit the
-  model, with depth values 0.973 to 0.977. Values are non-linear and must be
-  linearised before `unproject`. `unproject` itself is **not yet written**.
+  model, with depth values 0.973 to 0.977.
+- `unproject` (linearise depth, then invert P·V), tested on a unit cube with a
+  known answer: the centre pixel unprojects to z = 0.5 (the front face), linear
+  depth 2.5 (expected 2.5), and silhouette pixels land on the face edges.
+  **Pass.**
 
-### Texture-transfer spike
+### Texture-transfer spike: **FAILED against the plan's method**
 
-**Not run yet.**
+Setup: the angel decimated with `fast_simplification`, texture transferred with
+the plan's method (closest point on the old mesh, barycentric UVs, plain-colour
+strip for new surface). Compared with the original's front render, pixels inside
+the original silhouette, match within colour distance 30.
+
+| Test | Decimation | Lit | Match |
+| --- | --- | --- | --- |
+| Identity (no change) | none | yes | **99.6%** (checks the math and renderer) |
+| Plan method, per-face source | 500k → 300k | unlit | 88.9% |
+| Plan method, per-face source | 500k → 100k | unlit | 76.8% |
+| Plan method, per-face source | 500k → 100k | lit | 71.0% |
+| Per-corner source (variant) | 500k → 100k | lit | 61.8% (worse) |
+
+Untextured area: 0% (every new face finds a source surface within tolerance).
+Visually (side-by-side render): the transferred 100k version has dark speckles
+and a noisier face than the original. Smearing is visible.
+
+**Diagnosis.** The mapping is correct where the source is one flat chart. Loss
+grows with decimation ratio, so the cause is UV interpolation across the large
+new triangles, which span chart boundaries and fold areas of the original UV map.
+Choosing a source per corner made it worse.
+
+**Plan impact.** The plan's Step 0 gate is "no visible smearing or seams". It
+fails at 100k. The plan's Step 4 bar (95%, on a synthetic checker sphere at 2000
+faces) was not tested here. The fix most likely to work is different:
+**re-unwrap the decimated mesh (for example xatlas) and bake the texture from the
+original surface.** That changes a design decision in the plan, so it needs
+sign-off before Step 4.
 
 ## Open items before Step 1
 
