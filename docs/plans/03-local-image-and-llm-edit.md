@@ -395,9 +395,8 @@ for example:
     - **Raw metric (reported, not a bar):** the same without blur. The Step 0
       spike gave 83% at 100k faces, because fine speckle moves when the
       geometry changes.
-    The blur metric is a change from the original 95%-raw bar. It is
-    **proposed, not yet approved**: Step 4 must not use it until the user
-    signs it off (see `03-RESULTS.md`).
+    The blur metric replaces the original 95%-raw bar. **Approved by the
+    user** (see `03-RESULTS.md`).
   - `add_base(round, 4, 2, colour="#808080")` → `"baked"`. Every face below
     the original min z has UVs inside the fill strip, which samples as
     `#808080`. The sphere's faces still match the checker by the same pixel

@@ -90,9 +90,9 @@ gutter fill). Script: `scratchpad/spike_bake.py`.
 - The lit score is lower because the renderer recomputes normals per split vertex
   after xatlas, which changes shading. That is a spike-renderer effect, not the texture.
 
-**Status:** the bake works and its texture matches the original. The plan's raw
-95% bar is **not met** at 100k (83%). Meeting it needs the blur-2 metric, which is
-**proposed for approval** (see the plan's Step 4 texture tests).
+**Status: passes.** The bake works and its texture matches the original. The raw
+95% bar is not met at 100k (83%). The user approved replacing it with the blur-2
+metric (95%), so the texture gate passes on that metric.
 
 ### Texture-transfer spike: **FAILED (superseded by the bake above)**
 
@@ -127,8 +127,16 @@ sign-off before Step 4.
 
 ## Open items before Step 1
 
-0. Approve or reject the blur-2 texture metric (proposed).
+0. Blur-2 texture metric: **approved by the user.**
 
 1. Hands: find a render where the hands are visible, and re-run the vision test on them.
 2. Write `unproject` (linearise the depth texture first) and test it on a cube.
 3. Texture transfer spike (decimate and transfer, then compare renders).
+
+## Step 0 verdict
+
+All Step 0 gates pass: FLUX (time and memory), Qwen tool call, Qwen vision (4 of 4,
+front view, thinking off), renderer and depth, `unproject`, and the texture bake on
+the blur-2 metric (approved). Open risk carried forward: decimation holes (about
+2.6% of pixels at 100k), to be handled by `repair` in Step 4. Hands are weakly
+located (IoU 0.29) and need more test images.
