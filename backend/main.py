@@ -105,6 +105,10 @@ DETAIL_PHASES = ("Preparing region", "Refining region", "Merging region")
 PHASE_MARKER = "=== Region phase: "
 
 
+QUEUE_POLL_SECONDS = 3.0
+MEMORY_WAIT_STAGE = "Waiting for 5 GB of free memory"
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -227,9 +231,13 @@ def _stage_from_logs(lines: list[str]) -> str:
 
 
 class JobManager:
+    """Runs one engine job at a time. New generations wait in a queue."""
+
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
+        # Jobs marked running whose process has not been registered yet.
+        self.starting: set[str] = set()
         self.jobs = _read_registry()
         self.recover()
 
@@ -241,7 +249,10 @@ class JobManager:
         for job in self.jobs.values():
             if job.get("status") != "running":
                 continue
-            if _process_matches(job):
+            if job.get("pid") is None and not job.get("phase") and not (JOBS_ROOT / job["id"] / "model.glb").is_file():
+                # Dequeued but never launched before the server stopped: queue it again, first.
+                job.update(status="queued", stage="Queued", started_at=None, queue_rank=-1)
+            elif _process_matches(job):
                 job["stage"] = "Recovered running process"
             elif (JOBS_ROOT / job["id"] / "model.glb").is_file():
                 job.update(status="completed", stage="Complete", finished_at=_now())
@@ -258,8 +269,9 @@ class JobManager:
         with self.lock:
             for job in self.jobs.values():
                 if job.get("status") == "running":
-                    # A refinement is between commands for a moment; it is still active.
-                    if _process_matches(job) or (job.get("phase") and job["id"] in self.processes):
+                    # A job is active from the moment it is marked running until its
+                    # process exits, including the gap before the process is launched.
+                    if job["id"] in self.starting or job["id"] in self.processes or _process_matches(job):
                         return job
                     if job.get("phase") and (JOBS_ROOT / job["id"] / "model.glb").is_file():
                         job.update(status="completed", stage="Complete", phase=None, finished_at=_now(),
@@ -271,13 +283,10 @@ class JobManager:
             return None
 
     def create(self, content: bytes, metadata: dict[str, Any], settings: GenerationSettings) -> dict[str, Any]:
-        if self.active_job():
-            raise HTTPException(409, "A generation is already running.")
+        """Add a generation to the queue; it starts as soon as nothing else is running."""
         setup = inspect_setup()
         if not setup["ready"]:
             raise HTTPException(409, {"message": "Complete local model setup before generating.", "setup": setup})
-        if psutil.virtual_memory().available < MIN_AVAILABLE_MEMORY_BYTES:
-            raise HTTPException(503, "Free at least 5 GB of memory before starting a generation.")
         if shutil.disk_usage(DATA_ROOT.parent).free < MIN_GENERATION_DISK_BYTES:
             raise HTTPException(507, "Free at least 2 GB of disk space before generating.")
 
@@ -291,10 +300,10 @@ class JobManager:
         (job_dir / "settings.json").write_text(settings.model_dump_json(indent=2))
         job = {
             "id": job_id,
-            "status": "running",
+            "status": "queued",
             "stage": "Queued",
             "created_at": _now(),
-            "started_at": time.time(),
+            "started_at": None,
             "finished_at": None,
             "duration_seconds": None,
             "pid": None,
@@ -304,11 +313,68 @@ class JobManager:
             "error": None,
         }
         with self.lock:
+            ranks = [item.get("queue_rank", 0) for item in self.queued()]
+            job["queue_rank"] = max(ranks) + 1 if ranks else 0
             self.jobs[job_id] = job
             self.save()
-        thread = threading.Thread(target=self._run, args=(job_id, input_path), daemon=True)
-        thread.start()
+        self.dispatch()
         return self.public(job)
+
+    def queued(self) -> list[dict[str, Any]]:
+        """Queued jobs in the order they will run."""
+        with self.lock:
+            waiting = [job for job in self.jobs.values() if job.get("status") == "queued"]
+        return sorted(waiting, key=lambda job: (job.get("queue_rank", 0), job.get("created_at", "")))
+
+    def reorder(self, order: list[str]) -> list[dict[str, Any]]:
+        """Set the queue order. Unknown ids are ignored; queued jobs left out keep their order at the end."""
+        with self.lock:
+            current = [job["id"] for job in self.queued()]
+            known = set(current)
+            wanted = list(dict.fromkeys(job_id for job_id in order if job_id in known))
+            final = wanted + [job_id for job_id in current if job_id not in set(wanted)]
+            for rank, job_id in enumerate(final):
+                self.jobs[job_id]["queue_rank"] = rank
+            self.save()
+            return [self.public(job) for job in self.queued()]
+
+    def dispatch(self) -> None:
+        """Start the first queued job if nothing is running and there is memory for it."""
+        while True:
+            with self.lock:
+                if self.active_job():
+                    return
+                queue = self.queued()
+                if not queue:
+                    return
+                job = queue[0]
+                job_dir = JOBS_ROOT / job["id"]
+                input_path = next(job_dir.glob("original.*"), None)
+                if input_path is None:
+                    job.update(status="failed", stage="Failed", finished_at=_now(), queue_rank=None,
+                               error="The queued image is missing.")
+                    self.save()
+                    continue  # Try the next one.
+                if psutil.virtual_memory().available < MIN_AVAILABLE_MEMORY_BYTES:
+                    if job.get("stage") != MEMORY_WAIT_STAGE:
+                        job["stage"] = MEMORY_WAIT_STAGE
+                        self.save()
+                    return  # The queue loop tries again shortly.
+                job.update(status="running", stage="Queued", started_at=time.time(), queue_rank=None)
+                self.starting.add(job["id"])
+                self.save()
+            thread = threading.Thread(target=self._run, args=(job["id"], input_path), daemon=True)
+            thread.start()
+            return
+
+    def queue_loop(self, interval: float = QUEUE_POLL_SECONDS) -> None:
+        """Keep the queue moving: retries after low memory, and after a restart."""
+        while True:
+            try:
+                self.dispatch()
+            except Exception:  # Never let the loop die; the next pass retries.
+                pass
+            time.sleep(interval)
 
     def _command(self, job: dict[str, Any], input_path: Path) -> list[str]:
         settings = job["settings"]
@@ -348,6 +414,8 @@ class JobManager:
             job = self.jobs.get(job_id)
             if not job:
                 raise HTTPException(404, "Generation not found.")
+            if job.get("status") == "queued":
+                raise HTTPException(409, "This generation is queued; remove it from the queue instead.")
             if job.get("status") != "running":
                 raise HTTPException(409, "This generation is not running.")
             process = self.processes.get(job_id)
@@ -374,6 +442,7 @@ class JobManager:
                 raise HTTPException(409, "A generation is already running.")
             job.update(status="running", stage="Resuming from shape latent", error=None,
                        started_at=time.time(), finished_at=None, duration_seconds=None, pid=None)
+            self.starting.add(job_id)
             self.save()
         thread = threading.Thread(target=self._run_resume, args=(job_id,), daemon=True)
         thread.start()
@@ -385,8 +454,10 @@ class JobManager:
         original = next(job_dir.glob("original.*"), None)
         if original is None:
             with self.lock:
+                self.starting.discard(job_id)
                 job.update(status="failed", stage="Failed", error="Original input image is missing.")
                 self.save()
+            self.dispatch()
             return
         settings = job["settings"]
         command = [
@@ -425,6 +496,7 @@ class JobManager:
             job.update(status="running", stage=DETAIL_PHASES[0], phase=DETAIL_PHASES[0], error=None,
                        started_at=time.time(), finished_at=None, duration_seconds=None, pid=None,
                        detail=request.model_dump())
+            self.starting.add(job_id)
             self.save()
         thread = threading.Thread(target=self._run_detail, args=(job_id,), daemon=True)
         thread.start()
@@ -495,6 +567,7 @@ class JobManager:
             error = f"Could not refine the region: {exc}"
         with self.lock:
             self.processes.pop(job_id, None)
+            self.starting.discard(job_id)
             if job["status"] == "cancelled":
                 error = "Region refinement was cancelled; the previous model is unchanged."
             # The model on disk is still valid after a failure or cancel: the
@@ -502,6 +575,7 @@ class JobManager:
             job.update(status="completed", stage="Complete", error=error, phase=None,
                        finished_at=_now(), duration_seconds=round(time.time() - job["started_at"], 1))
             self.save()
+        self.dispatch()
 
     def _spawn(self, job: dict[str, Any], command: list[str], start_stage: str | None = None) -> int:
         """Run one engine command for a job, recording its pid, and return its exit code."""
@@ -513,6 +587,7 @@ class JobManager:
             )
             with self.lock:
                 self.processes[job_id] = process
+                self.starting.discard(job_id)
                 job["pid"] = process.pid
                 if start_stage:
                     job["stage"] = start_stage
@@ -553,9 +628,11 @@ class JobManager:
         except Exception as error:
             with self.lock:
                 self.processes.pop(job_id, None)
+                self.starting.discard(job_id)
                 job.update(status="failed", stage="Failed", finished_at=_now(),
                            error=f"Could not {action} Pixal3D: {error}")
                 self.save()
+        self.dispatch()
 
     def public(self, job: dict[str, Any]) -> dict[str, Any]:
         job_id = job["id"]
@@ -581,6 +658,9 @@ class JobManager:
                 # A refinement runs three commands; name the phase, then the step within it.
                 stage = job["phase"] if stage == "Starting inference" else f"{job['phase']}: {stage}"
         model_path = directory / "model.glb"
+        queue_position = None
+        if job.get("status") == "queued":
+            queue_position = next((index + 1 for index, item in enumerate(self.queued()) if item["id"] == job_id), None)
         return {
             "id": job_id,
             "status": job.get("status"),
@@ -598,6 +678,7 @@ class JobManager:
             "model_version": model_path.stat().st_mtime_ns if model_path.is_file() else None,
             "has_previous_model": (directory / "model_before_detail.glb").is_file(),
             "detail": job.get("detail"),
+            "queue_position": queue_position,
             "can_resume": job.get("status") in {"failed", "cancelled"} and
                           (directory / "checkpoints" / "shape_latent.npz").is_file(),
         }
@@ -641,6 +722,25 @@ async def create_job(image: UploadFile = File(...), settings: str = Form("{}")) 
     except ValidationError as error:
         raise HTTPException(422, error.errors()) from None
     return manager.create(content, metadata, parsed_settings)
+
+
+class QueueOrder(BaseModel):
+    order: list[str]
+
+
+@app.get("/api/queue")
+def get_queue() -> list[dict[str, Any]]:
+    return [manager.public(job) for job in manager.queued()]
+
+
+@app.put("/api/queue")
+def reorder_queue(request: QueueOrder) -> list[dict[str, Any]]:
+    return manager.reorder(request.order)
+
+
+@app.on_event("startup")
+def start_queue() -> None:
+    threading.Thread(target=manager.queue_loop, daemon=True).start()
 
 
 @app.get("/api/jobs")
@@ -742,13 +842,14 @@ def download_archive(job_id: str) -> FileResponse:
 @app.delete("/api/jobs/{job_id}")
 def delete_job(job_id: str) -> dict[str, bool]:
     directory = _job_dir(job_id)
-    job = manager.jobs.get(job_id)
-    if job and job.get("status") == "running":
-        raise HTTPException(409, "Cancel the running generation before deleting it.")
-    shutil.rmtree(directory)
     with manager.lock:
+        # Checked under the lock so the queue cannot start this job meanwhile.
+        job = manager.jobs.get(job_id)
+        if job and job.get("status") == "running":
+            raise HTTPException(409, "Cancel the running generation before deleting it.")
         manager.jobs.pop(job_id, None)
         manager.save()
+    shutil.rmtree(directory, ignore_errors=True)
     return {"deleted": True}
 
 

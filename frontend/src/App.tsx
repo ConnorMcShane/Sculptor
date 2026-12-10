@@ -12,6 +12,7 @@ import {
   Image as ImageIcon,
   ImageOff,
   ImagePlus,
+  ListPlus,
   LoaderCircle,
   Menu,
   Moon,
@@ -26,6 +27,7 @@ import { api } from './api'
 import type { GenerationJob, GenerationSettings, MeshDiagnostics, SetupProgress, SetupStatus } from './api'
 import { ImageCropper } from './ImageCropper'
 import { SculptToolbar } from './components/SculptToolbar'
+import { JobQueue } from './components/JobQueue'
 import { DEFAULT_SCULPT_SETTINGS, stepSize } from './sculpt/brushes'
 import type { SculptSettings } from './sculpt/brushes'
 import { SculptSession } from './sculpt/session'
@@ -112,6 +114,10 @@ function App() {
 
   const selectedJob = useMemo(() => jobs.find((job) => job.id === selectedId) ?? null, [jobs, selectedId])
   const activeJob = jobs.find((job) => job.status === 'running') ?? null
+  const queuedJobs = useMemo(
+    () => jobs.filter((job) => job.status === 'queued').sort((a, b) => (a.queue_position ?? 0) - (b.queue_position ?? 0)),
+    [jobs],
+  )
   const visibleModelStats = modelStats && modelStats.jobId === selectedJob?.id ? modelStats.stats : null
   const visibleDiagnostics = diagnostics && diagnostics.jobId === selectedJob?.id ? diagnostics.value : null
   const setupReady = setup?.ready
@@ -138,7 +144,7 @@ function App() {
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
   }, [sculptModified])
-  const jobPollInterval = activeJob ? 1200 : 5000
+  const jobPollInterval = activeJob || queuedJobs.length ? 1200 : 5000
   const onViewerStats = useCallback(
     (stats: ModelStats) => {
       if (selectedId) setModelStats({ jobId: selectedId, stats })
@@ -267,12 +273,14 @@ function App() {
   }
 
   async function generate() {
-    if (!file || !imageMetadata || activeJob) return
+    if (!file || !imageMetadata) return
     setActionError(null)
     try {
       const job = await api.generate(file, settings)
       setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)])
-      setSelectedId(job.id)
+      // The upload box stays open for the next image. With nothing selected the
+      // viewport follows the running job, and the queue panel lists the rest.
+      setSelectedId(null)
       setPage('studio')
       clearUpload()
     } catch (error) {
@@ -287,6 +295,31 @@ function App() {
       setJobs((current) => current.map((item) => (item.id === job.id ? job : item)))
     } catch (error) {
       setActionError(errorText(error))
+    }
+  }
+
+  async function reorderQueue(order: string[]) {
+    // Show the new order at once; the server's answer replaces it.
+    setJobs((current) =>
+      current.map((item) => (order.includes(item.id) ? { ...item, queue_position: order.indexOf(item.id) + 1 } : item)),
+    )
+    try {
+      const queued = await api.reorderQueue(order)
+      setJobs((current) => current.map((item) => queued.find((next) => next.id === item.id) ?? item))
+    } catch (error) {
+      setActionError(errorText(error))
+      api.jobs().then(setJobs).catch(() => undefined)
+    }
+  }
+
+  async function removeFromQueue(job: GenerationJob) {
+    try {
+      await api.remove(job.id)
+      setJobs((current) => current.filter((item) => item.id !== job.id))
+      if (selectedId === job.id) setSelectedId(null)
+    } catch (error) {
+      setActionError(errorText(error))
+      api.jobs().then(setJobs).catch(() => undefined)
     }
   }
 
@@ -490,7 +523,7 @@ function App() {
           <div className="topbar-right">
             {activeJob ? (
               <span className="topbar-job">
-                <i /> Generation running
+                <i /> Generation running{queuedJobs.length ? ` · ${queuedJobs.length} queued` : ''}
               </span>
             ) : (
               <span className="topbar-state">
@@ -554,18 +587,27 @@ function App() {
               </div>
               <button
                 className="button button-generate"
-                disabled={!file || !imageMetadata || isValidating || Boolean(activeJob)}
+                disabled={!file || !imageMetadata || isValidating}
                 onClick={generate}
               >
-                {activeJob ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />}
-                {activeJob ? 'Generation in progress' : 'Generate model'}
-                {!activeJob && <span>↗</span>}
+                {activeJob || queuedJobs.length ? <ListPlus size={17} /> : <Sparkles size={17} />}
+                {activeJob || queuedJobs.length ? 'Add to queue' : 'Generate model'}
+                <span>↗</span>
               </button>
               {actionError && (
                 <p className="inline-error" role="alert">
                   {actionError}
                 </p>
               )}
+              <JobQueue
+                running={activeJob}
+                queued={queuedJobs}
+                selectedId={selectedId}
+                onOpen={openJob}
+                onCancelRunning={cancelGeneration}
+                onRemove={removeFromQueue}
+                onReorder={reorderQueue}
+              />
               <div className="generation-summary">
                 <div>
                   <span>RESOLUTION</span>
@@ -663,6 +705,12 @@ function App() {
                 )}
                 {selectedJob?.status === 'running' ? (
                   <GenerationProgress job={selectedJob} onCancel={cancelGeneration} />
+                ) : selectedJob?.status === 'queued' ? (
+                  <div className="viewport-empty">
+                    <span className="empty-overline">QUEUED · POSITION {selectedJob.queue_position}</span>
+                    <b>{selectedJob.original_name} is waiting its turn</b>
+                    <span>{selectedJob.stage === 'Queued' ? 'It starts when the jobs ahead of it finish.' : selectedJob.stage}</span>
+                  </div>
                 ) : selectedJob?.has_model ? (
                   <Suspense
                     fallback={

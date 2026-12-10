@@ -11,8 +11,11 @@ Sculptor is a local studio for image-to-3D generation on Apple Silicon. Drop in 
 - **One image in, one model out.** Upload PNG, JPEG or WebP; background removal and camera estimation are on by default.
 - **Crop before you generate.** A built-in crop tool with free and fixed aspect ratios (1:1, 3:4, 2:3, 4:5) and numeric fields.
 - **Solid, printable meshes.** Each mesh is rebuilt as a closed surface before simplification, so thin shells and shredded hair/edges are filled rather than left open. See [How the solid rebuild works](#how-the-solid-rebuild-works).
-- **Tunable output.** Resolution (512 or 1024), target face count (10k to 1M), watertight grid (auto, 512, 768, or off) and smoothing passes (0 to 40) are all exposed in the Advanced panel.
-- **Interactive 3D viewer** with camera views and lighting presets.
+- **Generation queue.** Add as many images as you like; they run one after another while you get on with something else. Drag to reorder, or remove any that have not started.
+- **Tunable output.** Resolution (512 or 1024, plus experimental 1536 and 2048), target face count (10k to 1M), watertight grid (auto, 512, 768, or off) and smoothing passes (0 to 40) are all exposed in the Advanced panel.
+- **Interactive 3D viewer** with camera views, lighting presets, a texture toggle, and zoom-to-cursor for close inspection.
+- **Sculpting.** Touch up a model with Blender-style brushes, then save it back. See [Sculpting](#sculpting).
+- **Region refinement.** Rebuild a small area, such as a face, at higher detail and blend it in. See [Refining a region](#refining-a-region).
 - **History.** Every generation keeps its source image, settings, logs and checkpoints. Reopen any past run, reuse its source as a new input, or download it.
 - **Exports.** GLB (textured), a full local archive, and STL with local `trimesh` diagnostics (manifold, watertight and volume checks).
 - **Light and dark themes.** Follows your system setting by default and can be switched from the top bar.
@@ -56,14 +59,25 @@ Stop the server with `./stop.sh`.
 
    | Setting | Default | What it does |
    | --- | --- | --- |
-   | Resolution | 1024 | Shape resolution. 512 is faster and uses less memory. |
+   | Resolution | 1024 | Shape resolution. 512 is faster and uses less memory. 1536 and 2048 are experimental: the model was trained up to 1024, they need far more memory and time, and they keep their extra detail only with the watertight grid set to Off or 1024. |
    | Target faces | 500,000 | Triangle count after simplification. Higher keeps more detail. |
    | Watertight grid | 768 | Voxel grid for the solid rebuild. Auto uses the shape resolution, capped at 768. Off keeps the raw mesh. |
    | Smoothing passes | 6 | Taubin smoothing iterations applied to the solid. More passes give smoother surfaces but soften fine detail. |
    | Texture size | 1024 | Resolution of the baked texture. |
 
-3. **Generate**. Progress comes from the upstream stage logs; no percentage is invented.
+3. **Generate**. Progress comes from the upstream stage logs; no percentage is invented. While a generation is running the button reads **Add to queue**: see [The queue](#the-queue).
 4. **Inspect** the result in the viewer, then **download** the GLB, the archive, or convert to STL.
+
+### The queue
+
+Generations run one at a time. The **Queue** panel under the Generate button shows the running job and everything waiting behind it, in the order they will run.
+
+- **Add** an image while another is generating and it joins the end of the queue. The upload box clears straight away, ready for the next image, and each job keeps the settings it was added with.
+- **Reorder** by dragging a row by its handle, or hover a row and use its up and down arrows.
+- **Remove** a waiting job with its × button. That deletes only the queued upload. The × on the running job cancels it, and the next job starts.
+- **Click** a row to open that job in the viewer.
+
+The next job starts as soon as the previous one finishes, fails or is cancelled. If less than 5 GB of memory is free it waits, shows *Waiting for 5 GB of free memory*, and starts once memory frees up. The queue is saved with your generations, so it carries on after the app restarts. Queue a few images, keep the laptop plugged in, and leave it working.
 
 Generations are stored in:
 
@@ -150,7 +164,8 @@ tests/         Backend tests
 
 - Generation needs approved DINOv3 access and locally downloaded weights. Without them the app reports the missing setup instead of failing mid-run.
 - The model is single-image conditioned. Cluttered scenes and multi-view collages can produce fused or incomplete geometry, so use a single subject.
-- 1024 generation is memory-heavy. Close other large applications first, and keep the laptop plugged in: long runs are slow on battery.
+- One generation runs at a time; the rest wait in the queue. Region refinement and resume also need the engine, so they are refused while a generation is running.
+- 1024 generation is memory-heavy, and 1536 and 2048 more so. Close other large applications first, and keep the laptop plugged in: long runs are slow on battery.
 - The solid rebuild removes features thinner than about one voxel. It fills gaps, so the result is a solid rather than the thin shell the raw mesh describes.
 - STL output is not color-preserving, and the diagnostics are a check, not a guarantee of printability. Meshes generated before the solid rebuild are not watertight and should be regenerated.
 

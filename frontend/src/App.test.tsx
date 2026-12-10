@@ -184,6 +184,78 @@ describe('Sculptor', () => {
     })
   })
 
+  describe('generation queue', () => {
+    const base = {
+      created_at: '2026-12-01T00:00:00Z', duration_seconds: 30,
+      image: { width: 1000, height: 500, size_bytes: 1000, format: 'PNG' },
+      settings: { resolution: 1024, target_faces: 300000 }, error: null, logs: [], memory_bytes: null,
+      has_model: false, can_resume: false, model_version: null, has_previous_model: false, detail: null,
+    }
+    const running = { ...base, id: 'run', status: 'running', stage: 'Generating shape', original_name: 'santa.png', queue_position: null }
+    const first = { ...base, id: 'q1', status: 'queued', stage: 'Queued', original_name: 'angel.png', queue_position: 1 }
+    const second = { ...base, id: 'q2', status: 'queued', stage: 'Queued', original_name: 'robot.png', queue_position: 2 }
+
+    function mockQueue(calls: { method: string; url: string; body?: unknown }[]) {
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        if (method !== 'GET') {
+          calls.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : undefined })
+          const reply = method === 'PUT' ? [{ ...second, queue_position: 1 }, { ...first, queue_position: 2 }] : { deleted: true }
+          return new Response(JSON.stringify(reply), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        }
+        const body = url.endsWith('/api/status') ? readySetup
+          : url.endsWith('/api/jobs') ? [second, running, first]
+            : { status: 'idle', logs: [] }
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }))
+    }
+
+    const names = () => Array.from(document.querySelectorAll('.queue-item .queue-copy b')).map((node) => node.textContent)
+
+    it('lists the running job and the queue in order under the Generate button', async () => {
+      mockQueue([])
+      render(<App />)
+
+      const queue = await screen.findByRole('region', { name: 'Generation queue' })
+      expect(queue).toHaveTextContent('santa.png')
+      expect(queue).toHaveTextContent('2 waiting')
+      await waitFor(() => expect(names()).toEqual(['angel.png', 'robot.png']))
+      expect(screen.getByText(/Generation running · 2 queued/)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /Add to queue/ })).toBeInTheDocument()
+    })
+
+    it('reorders with the move buttons and by dragging', async () => {
+      const calls: { method: string; url: string; body?: unknown }[] = []
+      mockQueue(calls)
+      render(<App />)
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Move robot.png up' }))
+      await waitFor(() => expect(calls).toHaveLength(1))
+      expect(calls[0]).toEqual({ method: 'PUT', url: '/api/queue', body: { order: ['q2', 'q1'] } })
+      await waitFor(() => expect(names()).toEqual(['robot.png', 'angel.png']))
+
+      // Drag robot (now first) below angel.
+      const [top, bottom] = Array.from(document.querySelectorAll('.queue-item'))
+      const dataTransfer = { setData: () => undefined, effectAllowed: '', dropEffect: '' }
+      fireEvent.dragStart(top, { dataTransfer })
+      fireEvent.dragOver(bottom, { dataTransfer, clientY: 10 })
+      fireEvent.drop(bottom, { dataTransfer })
+      await waitFor(() => expect(calls).toHaveLength(2))
+      expect(calls[1].body).toEqual({ order: ['q1', 'q2'] })
+    })
+
+    it('removes a queued job', async () => {
+      const calls: { method: string; url: string; body?: unknown }[] = []
+      mockQueue(calls)
+      render(<App />)
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Remove angel.png from the queue' }))
+      await waitFor(() => expect(calls).toEqual([{ method: 'DELETE', url: '/api/jobs/q1', body: undefined }]))
+      await waitFor(() => expect(names()).toEqual(['robot.png']))
+    })
+  })
+
   describe('viewer tools', () => {
     const job = {
       id: '22222222-2222-2222-2222-222222222222', status: 'completed', stage: 'Complete',

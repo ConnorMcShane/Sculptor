@@ -63,7 +63,7 @@ export type GenerationSettings = {
 
 export type GenerationJob = {
   id: string
-  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
   stage: string
   created_at: string
   duration_seconds: number | null
@@ -79,6 +79,8 @@ export type GenerationJob = {
   model_version: number | null
   has_previous_model: boolean
   detail: { box: [number, number, number, number]; resolution: 512 | 1024 } | null
+  /** 1-based place in the queue while queued, otherwise null. */
+  queue_position: number | null
 }
 
 export type SetupProgress = {
@@ -146,6 +148,13 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'model/gltf-binary' },
       body: glb,
+    }),
+  /** Set the queue order; returns the queued jobs in their new order. */
+  reorderQueue: (order: string[]) =>
+    request<GenerationJob[]>('/queue', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ order }),
     }),
   remove: (id: string) => request<{ deleted: boolean }>(`/jobs/${id}`, { method: 'DELETE' }),
   convertStl: (id: string) => request<{ download_url: string; diagnostics: MeshDiagnostics }>(
