@@ -93,3 +93,33 @@ def test_merge_adds_bump_and_keeps_the_rest():
     added = merged.volume - trimesh.Trimesh(vertices=gv_solid, faces=gf_solid).volume
     expected = _bump_outside_volume()
     assert 0.75 * expected <= added <= 1.25 * expected
+
+
+def test_detail_outside_the_global_silhouette_does_not_extrude_backwards():
+    # The detail sees a blob (like hair) just past the top of the global
+    # silhouette, where the full model has no surface. It used to fill every
+    # such pixel column from the blob's front to the back of the sub-grid.
+    log = lambda *_: None  # noqa: E731
+    gv, gf = _global_mesh()
+    sphere = trimesh.creation.icosphere(subdivisions=4, radius=1.0 / S)
+    blob_centre = np.array([0.0, 1.1, 0.3])
+    blob = trimesh.creation.icosphere(subdivisions=3, radius=0.12 / S)
+    blob.apply_translation(blob_centre / S)
+    detail = trimesh.util.concatenate([sphere, blob])
+    info = _info()
+    centre_u, centre_v, _ = project(blob_centre[None], CAMERA, R_G)
+    half = 60.0
+    info["box_preprocessed"] = [centre_u[0] - half, centre_v[0] - half, centre_u[0] + half, centre_v[0] + half]
+    info["window_preprocessed"] = {"cx": float(centre_u[0]), "cy": float(centre_v[0]), "side": 2.6 * half}
+
+    mv, mf = merge_detail(gv, gf, np.asarray(detail.vertices), np.asarray(detail.faces), info, GRID, 10, log)
+
+    pitch = 2.0 / GRID
+    radius = np.linalg.norm(mv, axis=1)
+    behind_blob = (radius > 1.0 + 2 * pitch) & (mv[:, 2] < blob_centre[2] - 0.12 - 2 * pitch)
+    assert not behind_blob.any(), f"{int(behind_blob.sum())} vertices extruded behind the blob"
+    merged = trimesh.Trimesh(vertices=mv, faces=mf, process=True)
+    assert merged.is_watertight
+    gv_solid, gf_solid = solidify_mesh(gv, gf, GRID, taubin_iterations=10, log=log)
+    added = merged.volume - trimesh.Trimesh(vertices=gv_solid, faces=gf_solid).volume
+    assert added <= 1.25 * (4.0 / 3.0) * math.pi * 0.12 ** 3

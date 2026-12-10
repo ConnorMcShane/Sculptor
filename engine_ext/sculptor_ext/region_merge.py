@@ -268,6 +268,7 @@ BOX_FEATHER = 0.15
 FIELD_SIGMA = 1.2
 # Blend sigma, in voxels, for the weight field.
 WEIGHT_SIGMA = 2
+SILHOUETTE_SIGMA_PX = 2.0
 
 
 def merge_detail(global_v, global_f, detail_v, detail_f, info, grid_res, taubin_iterations, log=print):
@@ -342,13 +343,22 @@ def merge_detail(global_v, global_f, detail_v, detail_f, info, grid_res, taubin_
     w = np.clip(edge / (BOX_FEATHER * min(x1 - x0, y1 - y0)), 0, 1).astype(np.float32)
     del edge
     front_g = _front_depth_map(global_v, global_f, camera, R_g)
+    # Blend only where the full model has a surface at that pixel, fading to
+    # zero at its silhouette. Where it has none, its front depth is -inf, which
+    # used to make the depth band unbounded: the detail then filled each such
+    # pixel column from its front to the back of the sub-grid, a slab of
+    # extrusions behind the head.
+    has_g = np.isfinite(front_g)
+    global_cover = np.clip(2.0 * ndimage.gaussian_filter(has_g.astype(np.float32), SILHOUETTE_SIGMA_PX) - 1.0, 0, 1)
+    front_g = np.where(has_g, front_g, 0.0)
     pix_u = np.clip(np.floor(u), 0, R_g - 1).astype(np.int64)
     pix_v = np.clip(np.floor(v), 0, R_g - 1).astype(np.int64)
     del u, v
+    w *= global_cover[pix_v, pix_u].astype(np.float32)
     w *= np.clip(
         (zs[None, None, :] - front_g[pix_v, pix_u] + depth_band) / (0.5 * depth_band), 0, 1,
     ).astype(np.float32)
-    del pix_u, pix_v, front_g
+    del pix_u, pix_v, front_g, has_g, global_cover
 
     # The detail depth solid, evaluated per voxel in the detail camera.
     grid_points = np.stack(np.meshgrid(xs, ys, zs, indexing="ij"), axis=-1).reshape(-1, 3)
@@ -362,7 +372,14 @@ def merge_detail(global_v, global_f, detail_v, detail_f, info, grid_res, taubin_
     # Depth behind the detail surface, in global units; a ramp about 2 voxels
     # wide stands in for the blurred step of a voxel solid.
     behind = np.where(has, (front_d[iv, iu] - in_detail[:, 2]) * sigma, -np.inf)
-    detail_field = np.clip(0.5 + behind / (4.0 * pitch), 0, 1).astype(np.float32).reshape(tuple(sub_shape))
+    # Backstop: the detail is a shell of finite thickness behind its front,
+    # not an unbounded column, so a stray patch cannot run far backwards. It
+    # must stay deeper than real protrusions (a nose stands well proud of the
+    # full model's surface) plus the band the blend reaches inward.
+    thickness = 4.0 * depth_band
+    detail_field = (
+        np.clip(0.5 + behind / (4.0 * pitch), 0, 1) * np.clip(0.5 + (thickness - behind) / (4.0 * pitch), 0, 1)
+    ).astype(np.float32).reshape(tuple(sub_shape))
     has = has.reshape(tuple(sub_shape))
     del in_detail, du, dv, iu, iv, behind, inside_px
     # Feather the coverage edge so the blend does not step at the detail's silhouette.
