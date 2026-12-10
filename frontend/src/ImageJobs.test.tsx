@@ -1,0 +1,168 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import App from './App'
+import { buildImageForm, IMAGE_REFERENCE_LIMIT } from './api'
+import type { GenerationJob, ImageRequest, SetupStatus } from './api'
+import { addReferences, canSubmitImage, MakeImagePanel, REFERENCE_LIMIT_MESSAGE } from './components/MakeImagePanel'
+import { ImageCandidates } from './components/ImageCandidates'
+
+vi.mock('./ModelViewer', () => ({ ModelViewer: () => <div data-testid="viewer" /> }))
+
+const file = (name: string) => new File(['png'], name, { type: 'image/png' })
+
+const readySetup: SetupStatus = {
+  ready: true,
+  system: { platform: 'macOS-14.2', architecture: 'arm64', macos: '14.2', apple_silicon: true,
+    memory_total_bytes: 16_000_000_000, memory_available_bytes: 8_000_000_000 },
+  runtime: { python: '/p', python_available: true, engine_path: '/e', engine_available: true,
+    mlx_available: true, mlx_device: 'gpu' },
+  models: { pixal3d_available: true, pixal3d_missing: [], pixal3d_directory: '/c', dinov3_available: true,
+    dinov3_directory: '/d', naf_available: true, naf_path: '/n', moge_available: true, moge_directory: '/m',
+    sparse_decoder_available: true, texture_decoder_available: true },
+  hugging_face: { cli_available: true, authenticated: true, dinov3_access_url: 'https://example.test' },
+  storage: { free_bytes: 100_000_000_000, download_required_bytes: 27_000_000_000 },
+} as unknown as SetupStatus
+
+function imageJob(overrides: Partial<GenerationJob> = {}): GenerationJob {
+  return {
+    id: 'img1', kind: 'image', status: 'completed', stage: 'Complete',
+    created_at: '2026-01-01T00:00:00Z', duration_seconds: 60, original_name: 'a garden gnome',
+    image: null as unknown as GenerationJob['image'],
+    settings: { prompt: 'a garden gnome', count: 2, size: 1024, aspect: '3:4', width: 768, height: 1024,
+      steps: 4, refs: 0, seed: 40 } as unknown as GenerationJob['settings'],
+    error: null, logs: [], memory_bytes: null, has_model: false, can_resume: false,
+    model_version: null, has_previous_model: false, detail: null, queue_position: null,
+    candidates: [1, 2], ...overrides,
+  }
+}
+
+// A shape job made from a candidate: the backend always gives it its image size.
+const candidateJob = (id: string): GenerationJob => ({
+  ...imageJob({ id, kind: 'shape', original_name: 'candidate-1.png', status: 'queued', queue_position: 1,
+    stage: 'Queued', candidates: null }),
+  settings: {} as GenerationJob['settings'],
+  image: { width: 768, height: 1024, size_bytes: 1000, format: 'PNG' },
+})
+
+beforeEach(() => {
+  const values = new Map<string, string>()
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+  })
+  vi.stubGlobal('URL', Object.assign(URL, {
+    createObjectURL: vi.fn(() => 'blob:preview'),
+    revokeObjectURL: vi.fn(),
+  }))
+})
+afterEach(() => vi.unstubAllGlobals())
+
+describe('image job helpers', () => {
+  it('builds the multipart form the backend expects', async () => {
+    const refs = [file('a.png'), file('b.png')]
+    const form = buildImageForm({ prompt: '  a gnome  ', count: 3, size: 768, aspect: '2:3', seed: 9, refs })
+    expect(form.get('prompt')).toBe('a gnome')
+    expect(form.get('count')).toBe('3')
+    expect(form.get('size')).toBe('768')
+    expect(form.get('aspect')).toBe('2:3')
+    expect(form.get('seed')).toBe('9')
+    expect(form.getAll('refs')).toHaveLength(2)
+  })
+
+  it('leaves the seed out when none is chosen', () => {
+    const form = buildImageForm({ prompt: 'x', count: 1, size: 1024, aspect: '1:1', seed: null, refs: [] })
+    expect(form.has('seed')).toBe(false)
+    expect(form.has('refs')).toBe(false)
+  })
+
+  it('refuses a fourth reference', () => {
+    const current = [file('1.png'), file('2.png')]
+    const result = addReferences(current, [file('3.png'), file('4.png')])
+    expect(IMAGE_REFERENCE_LIMIT).toBe(3)
+    expect(result.refs).toHaveLength(3)
+    expect(result.refused).toBe(true)
+  })
+
+  it('needs a prompt of 1 to 2000 characters', () => {
+    expect(canSubmitImage('   ')).toBe(false)
+    expect(canSubmitImage('gnome')).toBe(true)
+    expect(canSubmitImage('x'.repeat(2001))).toBe(false)
+  })
+})
+
+describe('MakeImagePanel', () => {
+  it('shows the limit message when a fourth reference is chosen', async () => {
+    render(<MakeImagePanel busy={false} onSubmit={vi.fn(async () => undefined)} />)
+    const input = document.querySelector('.ref-add input') as HTMLInputElement
+    fireEvent.change(input, { target: { files: [file('1.png'), file('2.png'), file('3.png'), file('4.png')] } })
+    expect(await screen.findByText(REFERENCE_LIMIT_MESSAGE)).toBeInTheDocument()
+    expect(screen.getAllByRole('img').filter((img) => img.getAttribute('alt')?.startsWith('Reference'))).toHaveLength(3)
+  })
+
+  it('posts the chosen fields and says "Add to queue" while busy', async () => {
+    const onSubmit = vi.fn(async (_input: ImageRequest) => undefined)
+    const { rerender } = render(<MakeImagePanel busy={false} onSubmit={onSubmit} />)
+    fireEvent.change(document.querySelector('textarea') as HTMLTextAreaElement, { target: { value: 'a gnome' } })
+    fireEvent.change(screen.getByLabelText(/COUNT/i), { target: { value: '3' } })
+    fireEvent.click(screen.getByRole('button', { name: /make image/i }))
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ prompt: 'a gnome', count: 3, size: 1024, aspect: '3:4', seed: null })
+    rerender(<MakeImagePanel busy onSubmit={onSubmit} />)
+    expect(screen.getByRole('button', { name: /add to queue/i })).toBeDisabled()
+  })
+})
+
+describe('ImageCandidates', () => {
+  it('renders one tile per candidate and marks missing ones', () => {
+    const threeWay = imageJob({ candidates: [1, 3] })
+    threeWay.settings = { ...(threeWay.settings as unknown as Record<string, unknown>), count: 3 } as unknown as GenerationJob['settings']
+    render(<ImageCandidates job={threeWay} onUse={vi.fn()} />)
+    expect(screen.getAllByRole('img').filter((img) => img.getAttribute('alt')?.startsWith('Candidate'))).toHaveLength(2)
+    expect(screen.getByText('Not made')).toBeInTheDocument()
+  })
+
+  it('"Use as input" calls onUse with that candidate', async () => {
+    const onUse = vi.fn(async () => undefined)
+    render(<ImageCandidates job={imageJob()} onUse={onUse} />)
+    fireEvent.click(screen.getAllByRole('button', { name: /use as input/i })[1])
+    await waitFor(() => expect(onUse).toHaveBeenCalledWith(2))
+  })
+})
+
+describe('Image jobs in the studio', () => {
+  it('opens a finished image job, uses candidate 1 and selects the new 3D job', async () => {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      calls.push(`${method} ${url}`)
+      let body: unknown = { status: 'idle', logs: [] }
+      if (url.endsWith('/api/status')) body = readySetup
+      else if (url.endsWith('/api/jobs') && method === 'GET') body = [imageJob()]
+      else if (url.endsWith('/api/jobs/img1/candidates/1/use')) body = candidateJob('shape1')
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+    render(<App />)
+
+    fireEvent.click(await screen.findByRole('button', { name: /a garden gnome/ }))
+    expect(await screen.findByRole('region', { name: /image candidates/i })).toBeInTheDocument()
+    fireEvent.click(screen.getAllByRole('button', { name: /use as input/i })[0])
+
+    expect(await screen.findByText(/is waiting its turn/i)).toBeInTheDocument()
+    expect(calls).toContain('POST /api/jobs/img1/candidates/1/use')
+  })
+
+  it('the Make image mode is one click away and hides the photo Generate button', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const body = url.endsWith('/api/status') ? readySetup : url.endsWith('/api/jobs') ? [] : { status: 'idle', logs: [] }
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+    render(<App />)
+    expect(await screen.findByRole('button', { name: /generate model/i })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Make image' }))
+    expect(screen.getByRole('form', { name: /make image/i })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /generate model/i })).not.toBeInTheDocument()
+  })
+})

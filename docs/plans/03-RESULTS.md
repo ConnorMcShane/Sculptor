@@ -176,3 +176,26 @@ located (IoU 0.29) and need more test images.
   the `mflux-generate-flux2` and `-edit` commands, not one binary, because both
   commands are needed.
 - Frontend unchanged: `tsc` clean, 68 tests pass.
+
+## Step 3: image jobs (frontend)
+
+- Vitest: `src/ImageJobs.test.tsx`, 10 new tests. Full frontend suite **78 passed,
+  2 skipped** (68 before). Covers: the multipart form fields; the seed left out
+  when empty; the 4th reference refused with a message; the prompt limits; the
+  form posting the chosen fields and reading "Add to queue" while busy; the
+  candidate grid rendering N tiles with "Not made" for missing ones; **Use as
+  input** calling back with the candidate number; opening a finished image job
+  and using candidate 1 selecting the new 3D job; the Make image mode hiding the
+  photo Generate button.
+- `npx tsc -b` clean; `npm run build` succeeds.
+- Browser check (Playwright, Chromium, scratch script `image_e2e.cjs`, not
+  committed) against an isolated backend on port 8011: a scratch data folder, the
+  fake `mflux` (2 s per image) and a fake engine that forwards readiness probes
+  and fails any real engine run.
+  - PASS: Make image mode opens the form.
+  - PASS: the candidate grid shows 2 images.
+  - PASS: use as input adds a 3D job named candidate-1.png.
+- Fixes found by the browser check: a finished submitted image job is now opened
+  in the viewport automatically, if the user hasn't selected something else. The
+  photo resolution/faces summary is hidden in image mode.
+- Known gaps: the real-binary run in the next section is still to do.

@@ -63,10 +63,56 @@ export type GenerationSettings = {
 
 export type JobKind = 'shape' | 'image' | 'edit'
 
+/** Settings of an image job, as the backend stores them in `job.settings`. */
+export type ImageSettings = {
+  prompt: string
+  count: number
+  size: 512 | 768 | 1024
+  aspect: '1:1' | '3:4' | '2:3'
+  width: number
+  height: number
+  steps: number
+  refs: number
+  seed: number
+}
+
+/** The form for making images. Refs are at most three images. */
+export type ImageRequest = {
+  prompt: string
+  count: number
+  size: 512 | 768 | 1024
+  aspect: '1:1' | '3:4' | '2:3'
+  /** Null asks the backend to pick and record a seed. */
+  seed: number | null
+  refs: File[]
+}
+
+export const IMAGE_REFERENCE_LIMIT = 3
+export const IMAGE_PROMPT_LIMIT = 2000
+
+/** The multipart form POST /api/images expects. */
+export function buildImageForm(input: ImageRequest): FormData {
+  const form = new FormData()
+  form.append('prompt', input.prompt.trim())
+  form.append('count', String(input.count))
+  form.append('size', String(input.size))
+  form.append('aspect', input.aspect)
+  if (input.seed !== null) form.append('seed', String(input.seed))
+  for (const ref of input.refs) form.append('refs', ref, ref.name)
+  return form
+}
+
+/** Image settings of an image job. The backend stores them in the shared `settings` field. */
+export function imageSettingsOf(job: GenerationJob): ImageSettings | null {
+  return job.kind === 'image' ? (job.settings as unknown as ImageSettings) : null
+}
+
 export type GenerationJob = {
   id: string
   /** Missing on jobs saved before kinds existed; treat as 'shape'. */
   kind?: JobKind
+  /** Image jobs: the candidate numbers (1-based) that exist on disk. */
+  candidates?: number[] | null
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
   stage: string
   created_at: string
@@ -139,6 +185,11 @@ export const api = {
     form.append('settings', JSON.stringify(settings))
     return request<GenerationJob>('/jobs', { method: 'POST', body: form })
   },
+  makeImages: (input: ImageRequest) =>
+    request<GenerationJob>('/images', { method: 'POST', body: buildImageForm(input) }),
+  candidateUrl: (jobId: string, index: number) => `/api/jobs/${jobId}/candidates/${index}`,
+  useCandidate: (jobId: string, index: number) =>
+    request<GenerationJob>(`/jobs/${jobId}/candidates/${index}/use`, { method: 'POST' }),
   cancel: (id: string) => request<GenerationJob>(`/jobs/${id}/cancel`, { method: 'POST' }),
   resume: (id: string) => request<GenerationJob>(`/jobs/${id}/resume`, { method: 'POST' }),
   refineRegion: (id: string, box: [number, number, number, number], resolution: 512 | 1024 = 512) =>

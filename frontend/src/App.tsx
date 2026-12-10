@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useS
 import type { ReactNode } from 'react'
 import {
   Box,
+  Image as ImageGlyph,
   ChevronRight,
   CircleAlert,
   CircleCheck,
@@ -24,7 +25,9 @@ import {
   Sun,
 } from 'lucide-react'
 import { api } from './api'
-import type { GenerationJob, GenerationSettings, MeshDiagnostics, SetupProgress, SetupStatus } from './api'
+import type { GenerationJob, GenerationSettings, ImageRequest, MeshDiagnostics, SetupProgress, SetupStatus } from './api'
+import { ImageCandidates } from './components/ImageCandidates'
+import { MakeImagePanel } from './components/MakeImagePanel'
 import { ImageCropper } from './ImageCropper'
 import { SculptToolbar } from './components/SculptToolbar'
 import { JobQueue } from './components/JobQueue'
@@ -88,6 +91,10 @@ function App() {
   const [jobs, setJobs] = useState<GenerationJob[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(() => localStorage.getItem('pixal3d-selected'))
   const [page, setPage] = useState<Page>('studio')
+  // Left rail: photo to 3D (the existing flow) or making images locally.
+  const [inputMode, setInputMode] = useState<'photo' | 'image'>('photo')
+  // The image job just submitted: when it finishes, its candidates open in the viewport.
+  const [watchedImageId, setWatchedImageId] = useState<string | null>(null)
   const [settings, setSettings] = useState<GenerationSettings>(defaultSettings)
   const [file, setFile] = useState<File | null>(null)
   const [originalFile, setOriginalFile] = useState<File | null>(null)
@@ -118,6 +125,17 @@ function App() {
     () => jobs.filter((job) => job.status === 'queued').sort((a, b) => (a.queue_position ?? 0) - (b.queue_position ?? 0)),
     [jobs],
   )
+  useEffect(() => {
+    if (!watchedImageId) return
+    const watched = jobs.find((job) => job.id === watchedImageId)
+    if (!watched || watched.status === 'running' || watched.status === 'queued') return
+    setWatchedImageId(null)
+    // Only take the viewport if the user has not picked something else meanwhile.
+    if (selectedId === null) {
+      setSelectedId(watched.id)
+      setInputMode('image')
+    }
+  }, [jobs, watchedImageId, selectedId])
   const visibleModelStats = modelStats && modelStats.jobId === selectedJob?.id ? modelStats.stats : null
   const visibleDiagnostics = diagnostics && diagnostics.jobId === selectedJob?.id ? diagnostics.value : null
   const setupReady = setup?.ready
@@ -241,7 +259,29 @@ function App() {
     if (jobId !== selectedId) setSculptMode(false)
     setSelectedId(jobId)
     setPage('studio')
+    const opened = jobs.find((job) => job.id === jobId)
+    setInputMode(opened?.kind === 'image' ? 'image' : 'photo')
     clearUpload()
+  }
+
+  async function makeImages(input: ImageRequest) {
+    setActionError(null)
+    const job = await api.makeImages(input)
+    setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)])
+    // As with a photo, the viewport follows the running job while the form stays open.
+    setSelectedId(null)
+    setWatchedImageId(job.id)
+    setPage('studio')
+  }
+
+  async function useCandidate(job: GenerationJob, index: number) {
+    setActionError(null)
+    const next = await api.useCandidate(job.id, index)
+    setJobs((current) => [next, ...current.filter((item) => item.id !== next.id)])
+    // Using a candidate opens the photo flow with the new job selected.
+    setInputMode('photo')
+    setSelectedId(next.id)
+    setPage('studio')
   }
 
   async function reuseSource(job: GenerationJob) {
@@ -492,7 +532,9 @@ function App() {
             >
               <span className={`job-dot job-dot-${job.status}`} />
               <span className="recent-job-copy">
-                <b>{job.original_name}</b>
+                <b>
+                  {job.kind === 'image' && <ImageGlyph size={12} aria-hidden="true" />} {job.original_name}
+                </b>
                 <small>{dateLabel(job.created_at)}</small>
               </span>
             </button>
@@ -554,8 +596,31 @@ function App() {
         {page === 'studio' && (
           <main className="workbench">
             <div className="input-rail">
+              <div className="input-mode" role="group" aria-label="Input">
+                <button
+                  aria-pressed={inputMode === 'photo'}
+                  className={inputMode === 'photo' ? 'selected' : ''}
+                  onClick={() => setInputMode('photo')}
+                >
+                  Photo → 3D
+                </button>
+                <button
+                  aria-pressed={inputMode === 'image'}
+                  className={inputMode === 'image' ? 'selected' : ''}
+                  onClick={() => setInputMode('image')}
+                >
+                  Make image
+                </button>
+              </div>
+              {inputMode === 'image' ? (
+                <MakeImagePanel
+                  busy={Boolean(activeJob || queuedJobs.length)}
+                  onSubmit={makeImages}
+                />
+              ) : (
+              <>
               <UploadPanel
-                sourceJob={selectedJob}
+                sourceJob={selectedJob?.kind === 'image' ? null : selectedJob}
                 onReuse={() => selectedJob && reuseSource(selectedJob)}
                 onRefine={() => setIsSelectingRegion(true)}
                 refineDisabled={Boolean(activeJob)}
@@ -594,6 +659,8 @@ function App() {
                 {activeJob || queuedJobs.length ? 'Add to queue' : 'Generate model'}
                 <span>↗</span>
               </button>
+              </>
+              )}
               {actionError && (
                 <p className="inline-error" role="alert">
                   {actionError}
@@ -608,6 +675,7 @@ function App() {
                 onRemove={removeFromQueue}
                 onReorder={reorderQueue}
               />
+              {inputMode === 'photo' && (
               <div className="generation-summary">
                 <div>
                   <span>RESOLUTION</span>
@@ -618,6 +686,7 @@ function App() {
                   <b>{settings.target_faces.toLocaleString()} faces</b>
                 </div>
               </div>
+              )}
             </div>
 
             <section className="model-stage" aria-label="Generated model viewer">
@@ -703,7 +772,9 @@ function App() {
                     onSave={() => void saveSculpt()}
                   />
                 )}
-                {selectedJob?.status === 'running' ? (
+                {selectedJob?.kind === 'image' && selectedJob.status !== 'running' && selectedJob.status !== 'queued' ? (
+                  <ImageCandidates job={selectedJob} onUse={(index) => useCandidate(selectedJob, index)} />
+                ) : selectedJob?.status === 'running' ? (
                   <GenerationProgress job={selectedJob} onCancel={cancelGeneration} />
                 ) : selectedJob?.status === 'queued' ? (
                   <div className="viewport-empty">

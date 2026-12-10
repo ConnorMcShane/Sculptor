@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { DragEvent } from 'react'
-import { ChevronDown, ChevronUp, GripVertical, ListOrdered, LoaderCircle, X } from 'lucide-react'
+import { ChevronDown, ChevronUp, GripVertical, Image as ImageGlyph, ListOrdered, LoaderCircle, X } from 'lucide-react'
 import type { GenerationJob } from '../api'
 import { formatDuration } from '../format'
 import { moveInList } from '../queueOrder'
@@ -120,7 +120,13 @@ export function JobQueue({ running, queued, selectedId, onOpen, onCancelRunning,
                 <GripVertical size={15} />
               </span>
               <span className="queue-position">{index + 1}</span>
-              <img className="queue-thumb" src={`/api/jobs/${job.id}/original`} alt="" draggable={false} />
+              {job.kind === 'image' ? (
+                <span className="queue-thumb queue-thumb-image" aria-hidden="true">
+                  <ImageGlyph size={16} />
+                </span>
+              ) : (
+                <img className="queue-thumb" src={`/api/jobs/${job.id}/original`} alt="" draggable={false} />
+              )}
               <span className="queue-copy" title={job.original_name}>
                 <b>{job.original_name}</b>
                 <small>{job.stage === 'Queued' ? summary(job) : job.stage}</small>
