@@ -124,9 +124,9 @@ export class SculptSession {
     return this.bound.map((b) => b.mesh)
   }
 
-  /** Mean surface normal under the brush, for orienting the cursor ring. */
-  areaNormal(mesh: THREE.Mesh, point: ArrayLike<number>, radius: number) {
-    return this.bound.find((item) => item.mesh === mesh)?.sculpt.areaNormal(point, radius) ?? null
+  /** Surface direction under the brush (the Expand and Contract direction), for orienting the cursor ring. */
+  areaNormal(mesh: THREE.Mesh, point: ArrayLike<number>, radius: number, view?: ArrayLike<number>) {
+    return this.bound.find((item) => item.mesh === mesh)?.sculpt.areaNormal(point, radius, view) ?? null
   }
 
   setCentreMode(mode: CentreMode) {

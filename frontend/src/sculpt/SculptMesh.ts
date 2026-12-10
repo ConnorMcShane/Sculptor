@@ -21,6 +21,12 @@ export type DabSettings = {
   /** 0 to 1. */
   strength: number
   falloff: Falloff
+  /**
+   * World-space viewing direction (camera into the scene). Expand and
+   * Contract average only the normals facing the viewer, as Blender does,
+   * so the far side of a thin part does not tip the push direction.
+   */
+  view?: ArrayLike<number>
 }
 
 export type StrokeRecord = {
@@ -50,6 +56,11 @@ const SMOOTH_FOLD_START = 0.1
 const SMOOTH_FOLD_FULL = 0.4
 /** Kernel samples aimed for within each kernel; denser meshes are subsampled. */
 const SMOOTH_SAMPLES = 24
+/**
+ * Expand and Contract take their direction from normals within this share of
+ * the brush radius (Blender's Normal Radius, default 0.5).
+ */
+export const AREA_NORMAL_RADIUS = 0.5
 /** No vertex moves more than this share of the radius in one dab. */
 export const MAX_DAB_SHARE = 0.25
 /** A query covering more cells than this scans every vertex instead. */
@@ -427,8 +438,12 @@ export class SculptMesh {
     if (settings.brush === 'smooth') {
       count = this.smooth(centre, radius, strength, settings.falloff)
     } else {
+      // Draw-style brushes push along one direction for the whole dab.
+      const area = settings.brush === 'expand' || settings.brush === 'contract'
+        ? this.areaNormal(centre, radius, settings.view)
+        : null
       count = this.select(centre, radius, settings.falloff)
-      if (count > 0) this.displace(count, settings.brush, radius, strength)
+      if (count > 0) this.displace(count, settings.brush, radius, strength, area)
     }
     if (count > 0) this.updateNormalsAround(count)
     if (own) this.endStroke()
@@ -528,20 +543,26 @@ export class SculptMesh {
   }
 
   /** Falloff-weighted mean world normal of the vertices within a world sphere, or null. */
-  areaNormal(centre: ArrayLike<number>, radius: number): [number, number, number] | null {
+  areaNormal(centre: ArrayLike<number>, radius: number, view?: ArrayLike<number>): [number, number, number] | null {
     this.ensureCellSize(radius)
-    const count = this.select(centre, radius, 'smooth')
+    // Blender's area normal: the normals near the brush centre, front-facing
+    // ones only when there are any.
+    let count = this.select(centre, radius * AREA_NORMAL_RADIUS, 'smooth')
+    if (count === 0) count = this.select(centre, radius, 'smooth')
     if (count === 0) return null
     const n = new Float64Array(3)
-    let x = 0, y = 0, z = 0
+    const front = [0, 0, 0], back = [0, 0, 0]
     for (let s = 0; s < count; s++) {
       this.worldNormal(this.hits[s], n)
       const w = this.weights[s]
-      x += n[0] * w; y += n[1] * w; z += n[2] * w
+      const sum = view && n[0] * view[0] + n[1] * view[1] + n[2] * view[2] > 0 ? back : front
+      sum[0] += n[0] * w; sum[1] += n[1] * w; sum[2] += n[2] * w
     }
-    const len = Math.hypot(x, y, z)
-    return len > 0 ? [x / len, y / len, z / len] : null
+    const use = Math.hypot(front[0], front[1], front[2]) > 0 ? front : back
+    const len = Math.hypot(use[0], use[1], use[2])
+    return len > 0 ? [use[0] / len, use[1] / len, use[2] / len] : null
   }
+
 
   /** Vertices within a world-space sphere (for tests and diagnostics). */
   verticesWithin(centre: ArrayLike<number>, radius: number): Int32Array {
@@ -758,7 +779,7 @@ export class SculptMesh {
     if (drift > this.slack) this.slack = drift
   }
 
-  private displace(count: number, brush: BrushKind, radius: number, strength: number) {
+  private displace(count: number, brush: BrushKind, radius: number, strength: number, area: number[] | null) {
     const maxMove = radius * MAX_DAB_SHARE
     const c = this.centre
     const w = new Float64Array(3)
@@ -783,7 +804,13 @@ export class SculptMesh {
       const weight = this.weights[s]
       this.worldPosition(v, w)
       let tx = w[0], ty = w[1], tz = w[2]
-      if (brush === 'thicken' || brush === 'thin') {
+      if (brush === 'expand' || brush === 'contract') {
+        // Blender's Draw brush: every vertex moves along the area normal.
+        if (area) {
+          const amount = (brush === 'expand' ? 1 : -1) * MOVE_RATE * radius * strength * weight
+          tx += area[0] * amount; ty += area[1] * amount; tz += area[2] * amount
+        }
+      } else if (brush === 'thicken' || brush === 'thin') {
         this.worldNormal(v, nrm)
         const amount = (brush === 'thicken' ? 1 : -1) * MOVE_RATE * radius * strength * weight
         tx += nrm[0] * amount; ty += nrm[1] * amount; tz += nrm[2] * amount
@@ -791,10 +818,7 @@ export class SculptMesh {
         const rx = w[0] - c[0], ry = w[1] - c[1], rz = w[2] - c[2]
         const r = Math.hypot(rx, ry, rz)
         if (r > 1e-12) {
-          let amount: number
-          if (brush === 'expand') amount = MOVE_RATE * radius * strength * weight
-          else if (brush === 'contract') amount = -Math.min(MOVE_RATE * radius * strength * weight, r)
-          else amount = (meanRadius - r) * Math.min(1, NORMALIZE_RATE * strength * weight)
+          const amount = (meanRadius - r) * Math.min(1, NORMALIZE_RATE * strength * weight)
           tx += (rx / r) * amount; ty += (ry / r) * amount; tz += (rz / r) * amount
         }
       }

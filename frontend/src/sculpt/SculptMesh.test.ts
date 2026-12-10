@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { SculptHistory } from './history'
 import { SculptMesh, falloffWeight } from './SculptMesh'
 import type { BrushKind, DabSettings, Falloff } from './SculptMesh'
-import { awkwardMatrix, bake, cylinder, finPlane, irregularSphere, lowPolyIrregular, seamSphere, uvSphere } from './testMeshes'
+import { awkwardMatrix, bake, cylinder, finPlane, flatPlane, irregularSphere, lowPolyIrregular, seamSphere, uvSphere } from './testMeshes'
 import type { TestMesh } from './testMeshes'
 
 function make(mesh: TestMesh, matrix?: number[]) {
@@ -87,22 +87,25 @@ describe('falloff', () => {
 describe.each(MESHES)('brushes on a %s', (_name, build) => {
   const radius = (mesh: SculptMesh) => 0.25 * mesh.worldDiagonal()
 
-  it('Expand increases and Contract decreases radial distance of affected vertices', () => {
+  it('Expand moves along and Contract against the area normal, all in one direction', () => {
     for (const brush of ['expand', 'contract'] as BrushKind[]) {
       const mesh = make(build())
       const point = surfacePoint(mesh, [0.3, 0.2, 1])
       const r = radius(mesh)
+      const area = mesh.areaNormal(point, r)!
       const affected = mesh.verticesWithin(point, r)
       const before = worldPositions(mesh)
       mesh.dab(point, settings(brush, { radius: r }))
       const after = worldPositions(mesh)
       let moved = 0
       for (const v of affected) {
-        const delta = radial(mesh, after, v) - radial(mesh, before, v)
-        if (delta === 0) continue
+        const d = [0, 1, 2].map((a) => after[3 * v + a] - before[3 * v + a])
+        const len = Math.hypot(...d)
+        // Positions are float32: tiny moves at the brush edge carry rounding.
+        if (len < 1e-3 * r) continue
         moved++
-        if (brush === 'expand') expect(delta).toBeGreaterThan(0)
-        else expect(delta).toBeLessThan(0)
+        const along = (d[0] * area[0] + d[1] * area[1] + d[2] * area[2]) / len
+        expect(along).toBeCloseTo(brush === 'expand' ? 1 : -1, 3)
       }
       expect(moved).toBeGreaterThan(0)
     }
@@ -227,6 +230,49 @@ describe('Smooth and Normalize', () => {
       mesh.endStroke()
     }
     expect(finHeight()).toBeLessThan(before * 0.5)
+  })
+
+  it('Contract on a flat surface pushes straight in, not towards the model centre', () => {
+    const mesh = make(flatPlane())
+    const point = [0.6, 0.4, 0]
+    const affected = mesh.verticesWithin(point, 0.2)
+    const before = worldPositions(mesh)
+    mesh.dab(point, settings('contract', { radius: 0.2, view: [0, 0, -1] }))
+    const after = worldPositions(mesh)
+    let deepest = 0
+    for (const v of affected) {
+      expect(Math.abs(after[3 * v] - before[3 * v])).toBeLessThan(1e-7)
+      expect(Math.abs(after[3 * v + 1] - before[3 * v + 1])).toBeLessThan(1e-7)
+      deepest = Math.min(deepest, after[3 * v + 2] - before[3 * v + 2])
+    }
+    expect(deepest).toBeLessThan(0)
+  })
+
+  it('the push direction ignores the far side of a thin part', () => {
+    // Two parallel sheets 0.02 apart, facing away from each other, as a thin
+    // part would be. Viewed from +z, only the top sheet's normals count.
+    const top = flatPlane(), bottom = flatPlane()
+    const n = top.positions.length / 3
+    const positions = new Float32Array(6 * n), normals = new Float32Array(6 * n)
+    positions.set(top.positions)
+    normals.set(top.normals)
+    for (let v = 0; v < n; v++) {
+      positions[3 * (n + v)] = bottom.positions[3 * v]
+      positions[3 * (n + v) + 1] = bottom.positions[3 * v + 1]
+      positions[3 * (n + v) + 2] = -0.02
+      normals[3 * (n + v) + 2] = -1
+    }
+    const index = new Uint32Array(2 * top.index.length)
+    index.set(top.index)
+    for (let k = 0; k < top.index.length; k += 3) {
+      // Reverse the winding so the bottom sheet faces down.
+      index[top.index.length + k] = top.index[k] + n
+      index[top.index.length + k + 1] = top.index[k + 2] + n
+      index[top.index.length + k + 2] = top.index[k + 1] + n
+    }
+    const mesh = new SculptMesh(positions, index, { geometryNormals: normals })
+    const area = mesh.areaNormal([0, 0, 0], 0.3, [0, 0, -1])!
+    expect(area[2]).toBeCloseTo(1, 5)
   })
 
   it('Normalize reduces the variance of radial distance', () => {

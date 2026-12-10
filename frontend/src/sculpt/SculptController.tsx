@@ -90,7 +90,7 @@ export function SculptController({
       }
       // Orient by the mean normal under the brush, not the single face hit,
       // so the ring sits the way the affected area faces.
-      const area = session.areaNormal(hit.object as THREE.Mesh, hit.point.toArray(), radius())
+      const area = session.areaNormal(hit.object as THREE.Mesh, hit.point.toArray(), radius(), raycaster.ray.direction.toArray())
       if (area) worldNormal.set(area[0], area[1], area[2])
       else {
         normalMatrix.getNormalMatrix(hit.object.matrixWorld)
@@ -110,6 +110,7 @@ export function SculptController({
       radius: radius(),
       strength: live.current.strength / 100,
       falloff: live.current.falloff,
+      view: raycaster.ray.direction.toArray(),
     })
 
     const onPointerDown = (event: PointerEvent) => {

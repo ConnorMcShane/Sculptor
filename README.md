@@ -93,17 +93,17 @@ Press **Sculpt** in the viewer toolbar to touch up a model by painting on it. Dr
 
 | Brush | Key | What it does |
 | --- | --- | --- |
-| Expand | 1 | Pushes the surface away from the centre of the mesh. |
-| Contract | 2 | Pulls the surface towards the centre of the mesh. |
-| Thicken | 3 | Moves the surface outwards along its normals. |
-| Thin | 4 | Moves the surface inwards along its normals. |
+| Expand | 1 | Pushes the surface out along the average direction the surface under the brush faces, like Blender's Draw brush. |
+| Contract | 2 | Pushes the surface in, the opposite way, like Blender's Draw brush with Ctrl held. Use it to shrink a nose or flatten a bulge. |
+| Thicken | 3 | Moves each point out along its own normal, like Blender's Inflate brush. |
+| Thin | 4 | Moves each point in along its own normal (Inflate with Ctrl). |
 | Smooth | 5 | Flattens bumps, ridges, steps and folds narrower than about half the brush, and keeps the broader curves. To blend in a seam, use a brush about three times as wide as the seam and run along it a few times. Hold **S** to smooth with any brush. |
 | Normalize | 6 | Moves the surface towards the mean distance from the centre under the brush. |
 
 - **Brush size:** `[` and `]`, or Shift + scroll. Plain scroll still zooms, towards the point under the pointer.
 - **Strength:** `-` and `+`.
 - **Falloff:** Smooth, Linear or Sharp.
-- **Centre:** the centre of the model's bounding box, or the object origin.
+- **Centre:** the point Normalize measures from: the centre of the model's bounding box, or the object origin.
 - **Undo** (Ctrl/Cmd + Z) and **redo** (Ctrl/Cmd + Shift + Z) work one stroke at a time. **Reset** restores the mesh as it was when you started.
 - **Save** writes the sculpted model back to the generation, so STL export uses it. The previous model is kept as `model_before_sculpt.glb`.
 

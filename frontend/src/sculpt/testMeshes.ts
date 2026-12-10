@@ -201,3 +201,8 @@ function recomputedNormals(positions: Float32Array, index: Uint32Array): Float32
   geometry.computeVertexNormals()
   return (geometry.getAttribute('normal') as THREE.BufferAttribute).array as Float32Array
 }
+
+/** A flat 2 x 2 grid in the xy plane, facing +z. */
+export function flatPlane(segments = 80): TestMesh {
+  return fromGeometry(new THREE.PlaneGeometry(2, 2, segments, segments))
+}

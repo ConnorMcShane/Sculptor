@@ -4,9 +4,9 @@ export type BrushInfo = { kind: BrushKind; label: string; shortcut: string; tool
 
 export const BRUSHES: BrushInfo[] = [
   { kind: 'expand', label: 'Expand', shortcut: '1',
-    tooltip: 'Expand (1): Pushes the surface outwards, away from the centre of the mesh.' },
+    tooltip: 'Expand (1): Pushes the surface out, in the direction the surface under the brush faces (like Blender\'s Draw brush).' },
   { kind: 'contract', label: 'Contract', shortcut: '2',
-    tooltip: 'Contract (2): Pulls the surface inwards, towards the centre of the mesh.' },
+    tooltip: 'Contract (2): Pushes the surface in, against the direction the surface under the brush faces (like Blender\'s Draw brush with Ctrl).' },
   { kind: 'thicken', label: 'Thicken', shortcut: '3',
     tooltip: 'Thicken (3): Increases local surface thickness by moving vertices along their surface normals.' },
   { kind: 'thin', label: 'Thin', shortcut: '4',
@@ -53,7 +53,7 @@ export const TOOLTIPS = {
   size: 'Brush size ([ and ], or Shift + scroll): radius of the area affected, as a percentage of the model size.',
   strength: 'Strength (- and +): how far each dab moves the surface.',
   falloff: 'Falloff: how influence fades from full at the brush centre to none at its edge. Smooth is gentle, Linear is even, Sharp concentrates on the centre.',
-  centre: 'Centre: the point Expand, Contract and Normalize measure from. Bounds uses the centre of the model\'s bounding box; Origin uses the object origin.',
+  centre: 'Centre: the point Normalize measures from. Bounds uses the centre of the model\'s bounding box; Origin uses the object origin.',
   undo: 'Undo the last stroke (Ctrl/Cmd + Z).',
   redo: 'Redo the last undone stroke (Ctrl/Cmd + Shift + Z).',
   reset: 'Reset: discard every stroke since sculpting began and restore the original mesh.',
