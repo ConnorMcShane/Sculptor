@@ -1,4 +1,6 @@
 import os
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -88,24 +90,113 @@ def test_generation_command_uses_supported_flags_and_separate_arguments(tmp_path
     assert "--resolution 512" not in command
 
 
-def test_1024_resolution_is_not_gated_by_total_memory(monkeypatch, tmp_path: Path) -> None:
-    # On a 16 GB Mac 1024 must reach the free-memory check, not a total-memory block.
-    manager = object.__new__(main.JobManager)
-    monkeypatch.setattr(manager, "active_job", lambda: None)
+IMAGE_META = {"filename": "subject.png", "width": 512, "height": 512, "size_bytes": 20, "format": "PNG"}
+
+
+def _queue_manager(tmp_path: Path, monkeypatch, popen, available=10**11):
+    monkeypatch.setattr(main, "JOBS_ROOT", tmp_path / "jobs")
+    monkeypatch.setattr(main, "REGISTRY_PATH", tmp_path / "jobs.json")
+    monkeypatch.setattr(main, "INFERENCE_PYTHON", Path("/py"))
     monkeypatch.setattr(main, "inspect_setup", lambda: {"ready": True})
-    monkeypatch.setattr(main.psutil, "virtual_memory", lambda: SimpleNamespace(
-        total=16_000_000_000, available=1_000_000_000,
-    ))
+    monkeypatch.setattr(main.subprocess, "Popen", popen)
+    memory = SimpleNamespace(available=available, total=16_000_000_000)
+    monkeypatch.setattr(main.psutil, "virtual_memory", lambda: memory)
+    return main.JobManager(), memory
+
+
+def _wait_for(condition, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if condition():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_low_memory_waits_in_the_queue_instead_of_failing(tmp_path: Path, monkeypatch) -> None:
+    # On a 16 GB Mac with little free memory, 1024 waits rather than being refused.
+    popen = _RecordingPopen([0])
+    manager, memory = _queue_manager(tmp_path, monkeypatch, popen, available=1_000_000_000)
+
+    job = manager.create(b"img", IMAGE_META, main.GenerationSettings(resolution=1024))
+
+    assert job["status"] == "queued"
+    assert job["stage"] == main.MEMORY_WAIT_STAGE
+    assert popen.calls == []
+    memory.available = 10**11
+    manager.dispatch()
+    assert _wait_for(lambda: len(popen.calls) == 1)
+
+
+def test_generations_queue_behind_the_running_one_and_start_in_order(tmp_path: Path, monkeypatch) -> None:
+    gate = threading.Event()
+    popen = _RecordingPopen([0, 0, 0], gate=gate)
+    manager, _ = _queue_manager(tmp_path, monkeypatch, popen)
+
+    first = manager.create(b"img", IMAGE_META, main.GenerationSettings())
+    second = manager.create(b"img", IMAGE_META, main.GenerationSettings())
+    third = manager.create(b"img", IMAGE_META, main.GenerationSettings())
+
+    assert _wait_for(lambda: len(popen.calls) == 1)
+    assert manager.jobs[first["id"]]["status"] == "running"
+    assert [job["id"] for job in manager.queued()] == [second["id"], third["id"]]
+    assert manager.public(manager.jobs[third["id"]])["queue_position"] == 2
+
+    # Move the third ahead of the second; it runs next.
+    order = manager.reorder([third["id"], "unknown-id"])
+    assert [job["id"] for job in order] == [third["id"], second["id"]]
+    assert [job["queue_position"] for job in order] == [1, 2]
+
+    gate.set()
+    assert _wait_for(lambda: len(popen.calls) == 3)
+    started = [call[call.index("--image") + 1] for call in popen.calls]
+    assert [Path(path).parent.name for path in started] == [first["id"], third["id"], second["id"]]
+    assert _wait_for(lambda: not manager.active_job())
+
+
+def test_queued_job_can_be_removed_but_not_cancelled(tmp_path: Path, monkeypatch) -> None:
+    gate = threading.Event()
+    popen = _RecordingPopen([0, 0], gate=gate)
+    manager, _ = _queue_manager(tmp_path, monkeypatch, popen)
+    monkeypatch.setattr(main, "manager", manager)
+    manager.create(b"img", IMAGE_META, main.GenerationSettings())
+    queued = manager.create(b"img", IMAGE_META, main.GenerationSettings())
 
     with pytest.raises(HTTPException) as error:
-        manager.create(
-            b"validated-image",
-            {"filename": "subject.png", "width": 512, "height": 512, "size_bytes": 20, "format": "PNG"},
-            main.GenerationSettings(resolution=1024),
-        )
+        manager.cancel(queued["id"])
+    assert error.value.status_code == 409
 
-    assert error.value.status_code == 503
-    assert "5 GB" in error.value.detail
+    assert main.delete_job(queued["id"]) == {"deleted": True}
+    assert queued["id"] not in manager.jobs
+    assert not (tmp_path / "jobs" / queued["id"]).exists()
+    gate.set()
+    assert _wait_for(lambda: not manager.active_job())
+    assert len(popen.calls) == 1
+
+
+def test_restart_requeues_a_job_that_never_launched(tmp_path: Path, monkeypatch) -> None:
+    import json as _json
+
+    registry = tmp_path / "jobs.json"
+    (tmp_path / "jobs" / "lost").mkdir(parents=True)
+    registry.write_text(_json.dumps({"lost": {
+        "id": "lost", "status": "running", "stage": "Queued", "pid": None, "created_at": "x",
+    }}))
+    monkeypatch.setattr(main, "JOBS_ROOT", tmp_path / "jobs")
+    monkeypatch.setattr(main, "REGISTRY_PATH", registry)
+
+    manager = main.JobManager()
+
+    assert manager.jobs["lost"]["status"] == "queued"
+    assert [job["id"] for job in manager.queued()] == ["lost"]
+
+
+def test_experimental_resolutions_pass_through_and_others_are_rejected(tmp_path: Path) -> None:
+    for resolution in (1536, 2048):
+        settings = main.GenerationSettings(resolution=resolution).model_dump()
+        assert settings["resolution"] == resolution
+    with pytest.raises(ValueError):
+        main.GenerationSettings(resolution=4096)
 
 
 def test_stl_export_reports_watertight_diagnostics(tmp_path: Path, monkeypatch) -> None:
@@ -444,3 +535,55 @@ def test_stage_names_the_refinement_phase(tmp_path: Path, monkeypatch) -> None:
     assert manager.public(job)["stage"] == "Refining region"
     (job_dir / "generation.log").write_text("Saved: x\n")
     assert manager.public(job)["stage"] == "Refining region"
+
+
+def _glb(payload: bytes = b"") -> bytes:
+    body = b"JSON" + payload
+    total = 12 + len(body)
+    return b"glTF" + (2).to_bytes(4, "little") + total.to_bytes(4, "little") + body
+
+
+def test_save_model_replaces_glb_and_keeps_a_backup(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    manager, job_dir = _detail_manager(tmp_path, monkeypatch, _RecordingPopen([]))
+    monkeypatch.setattr(main, "manager", manager)
+    monkeypatch.setattr(main, "_job_dir", lambda job_id: job_dir)
+    (job_dir / "model.stl").write_bytes(b"old stl")
+    client = TestClient(main.app)
+
+    first = _glb(b"first")
+    response = client.post(f"/api/jobs/{DETAIL_JOB}/model", content=first,
+                           headers={"Content-Type": "model/gltf-binary"})
+    assert response.status_code == 200, response.text
+    assert (job_dir / "model.glb").read_bytes() == first
+    assert (job_dir / "model_before_sculpt.glb").read_bytes() == b"glTF-original"
+    assert not (job_dir / "model.stl").exists()
+
+    # A second save keeps the first backup (the pre-sculpt model).
+    client.post(f"/api/jobs/{DETAIL_JOB}/model", content=_glb(b"second"))
+    assert (job_dir / "model_before_sculpt.glb").read_bytes() == b"glTF-original"
+    assert (job_dir / "model.glb").read_bytes() == _glb(b"second")
+
+
+@pytest.mark.parametrize("body", [b"not a glb", b"glTF" + b"\x01\x00\x00\x00" + b"\x0c\x00\x00\x00",
+                                  _glb(b"x")[:-1]])
+def test_save_model_rejects_invalid_glb(tmp_path: Path, monkeypatch, body: bytes) -> None:
+    from fastapi.testclient import TestClient
+
+    manager, job_dir = _detail_manager(tmp_path, monkeypatch, _RecordingPopen([]))
+    monkeypatch.setattr(main, "manager", manager)
+    monkeypatch.setattr(main, "_job_dir", lambda job_id: job_dir)
+    response = TestClient(main.app).post(f"/api/jobs/{DETAIL_JOB}/model", content=body)
+    assert response.status_code == 422
+    assert (job_dir / "model.glb").read_bytes() == b"glTF-original"
+
+
+def test_save_model_refuses_while_running(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    manager, job_dir = _detail_manager(tmp_path, monkeypatch, _RecordingPopen([]), status="running")
+    monkeypatch.setattr(main, "manager", manager)
+    monkeypatch.setattr(main, "_job_dir", lambda job_id: job_dir)
+    response = TestClient(main.app).post(f"/api/jobs/{DETAIL_JOB}/model", content=_glb())
+    assert response.status_code == 409

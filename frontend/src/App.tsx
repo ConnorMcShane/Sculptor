@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import {
   Box,
@@ -9,11 +9,15 @@ import {
   Download,
   FileArchive,
   FolderClock,
+  Image as ImageIcon,
+  ImageOff,
   ImagePlus,
+  ListPlus,
   LoaderCircle,
   Menu,
   Moon,
   Move3d,
+  Paintbrush,
   RotateCcw,
   Settings2,
   Sparkles,
@@ -22,6 +26,12 @@ import {
 import { api } from './api'
 import type { GenerationJob, GenerationSettings, MeshDiagnostics, SetupProgress, SetupStatus } from './api'
 import { ImageCropper } from './ImageCropper'
+import { SculptToolbar } from './components/SculptToolbar'
+import { JobQueue } from './components/JobQueue'
+import { DEFAULT_SCULPT_SETTINGS, stepSize } from './sculpt/brushes'
+import type { SculptSettings } from './sculpt/brushes'
+import { SculptSession } from './sculpt/session'
+import { useSculptShortcuts } from './sculpt/useSculptShortcuts'
 import type { CameraView, ModelStats, StudioLight } from './ModelViewer'
 import { formatDuration, dateLabel, errorText } from './format'
 import { UploadPanel } from './components/UploadPanel'
@@ -90,6 +100,10 @@ function App() {
   const [isDragging, setIsDragging] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [wireframe, setWireframe] = useState(false)
+  const [showTexture, setShowTexture] = useState(true)
+  const [sculptMode, setSculptMode] = useState(false)
+  const [sculptSettings, setSculptSettings] = useState<SculptSettings>(DEFAULT_SCULPT_SETTINGS)
+  const [isSavingSculpt, setIsSavingSculpt] = useState(false)
   const [cameraView, setCameraView] = useState<CameraView>('front')
   const [light, setLight] = useState<StudioLight>('balanced')
   const [background, setBackground] = useState('#202526')
@@ -100,10 +114,37 @@ function App() {
 
   const selectedJob = useMemo(() => jobs.find((job) => job.id === selectedId) ?? null, [jobs, selectedId])
   const activeJob = jobs.find((job) => job.status === 'running') ?? null
+  const queuedJobs = useMemo(
+    () => jobs.filter((job) => job.status === 'queued').sort((a, b) => (a.queue_position ?? 0) - (b.queue_position ?? 0)),
+    [jobs],
+  )
   const visibleModelStats = modelStats && modelStats.jobId === selectedJob?.id ? modelStats.stats : null
   const visibleDiagnostics = diagnostics && diagnostics.jobId === selectedJob?.id ? diagnostics.value : null
   const setupReady = setup?.ready
-  const jobPollInterval = activeJob ? 1200 : 5000
+  // One sculpt session per loaded model file; a save or re-bake starts a new one.
+  const sculptKey = selectedJob?.has_model ? `${selectedJob.id}:${selectedJob.model_version}` : null
+  const sculptSession = useMemo(() => (sculptKey ? new SculptSession() : null), [sculptKey])
+  const sculptState = useSyncExternalStore(
+    useCallback((listener: () => void) => sculptSession?.subscribe(listener) ?? (() => {}), [sculptSession]),
+    () => sculptSession?.getState() ?? null,
+  )
+  const sculptModified = Boolean(sculptState?.modified)
+  const canSculpt = Boolean(selectedJob?.has_model && selectedJob.status !== 'running')
+  const sculptActive = sculptMode && canSculpt
+  const undoSculpt = useCallback(() => sculptSession?.undo(), [sculptSession])
+  const redoSculpt = useCallback(() => sculptSession?.redo(), [sculptSession])
+  const resizeBrush = useCallback(
+    (steps: number) => setSculptSettings((current) => ({ ...current, size: stepSize(current.size, steps) })),
+    [],
+  )
+  useSculptShortcuts({ enabled: sculptActive, setSettings: setSculptSettings, onUndo: undoSculpt, onRedo: redoSculpt })
+  useEffect(() => {
+    if (!sculptModified) return
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault()
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [sculptModified])
+  const jobPollInterval = activeJob || queuedJobs.length ? 1200 : 5000
   const onViewerStats = useCallback(
     (stats: ModelStats) => {
       if (selectedId) setModelStats({ jobId: selectedId, stats })
@@ -166,8 +207,12 @@ function App() {
     return () => window.clearInterval(timer)
   }, [jobPollInterval])
 
+  function confirmDiscardSculpt() {
+    return !sculptModified || window.confirm('Discard unsaved sculpt changes?')
+  }
+
   async function loadFile(nextFile: File | undefined) {
-    if (!nextFile) return
+    if (!nextFile || !confirmDiscardSculpt()) return
     // A new upload starts a new generation, so the viewport stops showing a past render.
     setSelectedId(null)
     setOriginalFile(nextFile)
@@ -184,12 +229,16 @@ function App() {
   }
 
   function startNewGeneration() {
+    if (!confirmDiscardSculpt()) return
+    setSculptMode(false)
     setPage('studio')
     setSelectedId(null)
     clearUpload()
   }
 
   function openJob(jobId: string) {
+    if (jobId !== selectedId && !confirmDiscardSculpt()) return
+    if (jobId !== selectedId) setSculptMode(false)
     setSelectedId(jobId)
     setPage('studio')
     clearUpload()
@@ -224,12 +273,14 @@ function App() {
   }
 
   async function generate() {
-    if (!file || !imageMetadata || activeJob) return
+    if (!file || !imageMetadata) return
     setActionError(null)
     try {
       const job = await api.generate(file, settings)
       setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)])
-      setSelectedId(job.id)
+      // The upload box stays open for the next image. With nothing selected the
+      // viewport follows the running job, and the queue panel lists the rest.
+      setSelectedId(null)
       setPage('studio')
       clearUpload()
     } catch (error) {
@@ -244,6 +295,31 @@ function App() {
       setJobs((current) => current.map((item) => (item.id === job.id ? job : item)))
     } catch (error) {
       setActionError(errorText(error))
+    }
+  }
+
+  async function reorderQueue(order: string[]) {
+    // Show the new order at once; the server's answer replaces it.
+    setJobs((current) =>
+      current.map((item) => (order.includes(item.id) ? { ...item, queue_position: order.indexOf(item.id) + 1 } : item)),
+    )
+    try {
+      const queued = await api.reorderQueue(order)
+      setJobs((current) => current.map((item) => queued.find((next) => next.id === item.id) ?? item))
+    } catch (error) {
+      setActionError(errorText(error))
+      api.jobs().then(setJobs).catch(() => undefined)
+    }
+  }
+
+  async function removeFromQueue(job: GenerationJob) {
+    try {
+      await api.remove(job.id)
+      setJobs((current) => current.filter((item) => item.id !== job.id))
+      if (selectedId === job.id) setSelectedId(null)
+    } catch (error) {
+      setActionError(errorText(error))
+      api.jobs().then(setJobs).catch(() => undefined)
     }
   }
 
@@ -264,6 +340,26 @@ function App() {
       setJobs((current) => current.map((item) => (item.id === next.id ? next : item)))
     } catch (error) {
       setActionError(errorText(error))
+    }
+  }
+
+  function resetSculpt() {
+    if (!sculptSession || !window.confirm('Reset the mesh? Every stroke since sculpting began will be discarded.')) return
+    sculptSession.reset()
+  }
+
+  async function saveSculpt() {
+    if (!sculptSession || !selectedJob) return
+    setIsSavingSculpt(true)
+    setActionError(null)
+    try {
+      const glb = await sculptSession.exportGLB()
+      const next = await api.saveModel(selectedJob.id, glb)
+      setJobs((current) => current.map((item) => (item.id === next.id ? next : item)))
+    } catch (error) {
+      setActionError(errorText(error))
+    } finally {
+      setIsSavingSculpt(false)
     }
   }
 
@@ -427,7 +523,7 @@ function App() {
           <div className="topbar-right">
             {activeJob ? (
               <span className="topbar-job">
-                <i /> Generation running
+                <i /> Generation running{queuedJobs.length ? ` · ${queuedJobs.length} queued` : ''}
               </span>
             ) : (
               <span className="topbar-state">
@@ -491,18 +587,27 @@ function App() {
               </div>
               <button
                 className="button button-generate"
-                disabled={!file || !imageMetadata || isValidating || Boolean(activeJob)}
+                disabled={!file || !imageMetadata || isValidating}
                 onClick={generate}
               >
-                {activeJob ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />}
-                {activeJob ? 'Generation in progress' : 'Generate model'}
-                {!activeJob && <span>↗</span>}
+                {activeJob || queuedJobs.length ? <ListPlus size={17} /> : <Sparkles size={17} />}
+                {activeJob || queuedJobs.length ? 'Add to queue' : 'Generate model'}
+                <span>↗</span>
               </button>
               {actionError && (
                 <p className="inline-error" role="alert">
                   {actionError}
                 </p>
               )}
+              <JobQueue
+                running={activeJob}
+                queued={queuedJobs}
+                selectedId={selectedId}
+                onOpen={openJob}
+                onCancelRunning={cancelGeneration}
+                onRemove={removeFromQueue}
+                onReorder={reorderQueue}
+              />
               <div className="generation-summary">
                 <div>
                   <span>RESOLUTION</span>
@@ -535,6 +640,25 @@ function App() {
                       ))}
                     </div>
                     <button
+                      className={`button button-small sculpt-toggle ${sculptActive ? 'active' : ''}`}
+                      title="Sculpt mode: paint on the model to reshape it"
+                      aria-pressed={sculptActive}
+                      disabled={!canSculpt}
+                      onClick={() => setSculptMode((value) => !value)}
+                    >
+                      <Paintbrush size={14} /> Sculpt
+                      {sculptModified && <i className="unsaved-dot" title="Unsaved sculpt changes" />}
+                    </button>
+                    <button
+                      className={`icon-button ${showTexture ? '' : 'active'}`}
+                      title={showTexture ? 'Hide texture' : 'Show texture'}
+                      aria-label={showTexture ? 'Hide texture' : 'Show texture'}
+                      aria-pressed={!showTexture}
+                      onClick={() => setShowTexture((value) => !value)}
+                    >
+                      {showTexture ? <ImageIcon size={16} /> : <ImageOff size={16} />}
+                    </button>
+                    <button
                       className={`icon-button ${wireframe ? 'active' : ''}`}
                       title="Toggle wireframe"
                       aria-label="Toggle wireframe"
@@ -566,8 +690,27 @@ function App() {
                 )}
               </div>
               <div className="viewport">
+                {sculptActive && sculptState && (
+                  <SculptToolbar
+                    settings={sculptSettings}
+                    setSettings={setSculptSettings}
+                    history={sculptState}
+                    modified={sculptModified}
+                    saving={isSavingSculpt}
+                    onUndo={undoSculpt}
+                    onRedo={redoSculpt}
+                    onReset={resetSculpt}
+                    onSave={() => void saveSculpt()}
+                  />
+                )}
                 {selectedJob?.status === 'running' ? (
                   <GenerationProgress job={selectedJob} onCancel={cancelGeneration} />
+                ) : selectedJob?.status === 'queued' ? (
+                  <div className="viewport-empty">
+                    <span className="empty-overline">QUEUED · POSITION {selectedJob.queue_position}</span>
+                    <b>{selectedJob.original_name} is waiting its turn</b>
+                    <span>{selectedJob.stage === 'Queued' ? 'It starts when the jobs ahead of it finish.' : selectedJob.stage}</span>
+                  </div>
                 ) : selectedJob?.has_model ? (
                   <Suspense
                     fallback={
@@ -580,6 +723,13 @@ function App() {
                       key={selectedJob.id}
                       url={`/api/jobs/${selectedJob.id}/download?v=${selectedJob.model_version}`}
                       wireframe={wireframe}
+                      showTexture={showTexture}
+                      sculpt={sculptSession ? {
+                        session: sculptSession,
+                        enabled: sculptActive,
+                        settings: sculptSettings,
+                        onResizeSteps: resizeBrush,
+                      } : null}
                       background={background}
                       light={light}
                       view={cameraView}

@@ -4,7 +4,14 @@ import App from './App'
 import type { GenerationJob, SetupStatus } from './api'
 
 vi.mock('./ModelViewer', () => ({
-  ModelViewer: ({ url }: { url: string }) => <div data-testid="viewer" data-url={url} />,
+  ModelViewer: ({ url, showTexture, sculpt }: { url: string; showTexture?: boolean; sculpt?: { enabled: boolean } | null }) => (
+    <div
+      data-testid="viewer"
+      data-url={url}
+      data-texture={String(showTexture)}
+      data-sculpt={String(Boolean(sculpt?.enabled))}
+    />
+  ),
 }))
 
 const incompleteSetup: SetupStatus = {
@@ -91,6 +98,11 @@ describe('Sculptor', () => {
     expect(resolution).toHaveValue('1024')
     expect(screen.getAllByText(/peaks around 13 to 17 GB/i).length).toBeGreaterThan(0)
     expect(screen.queryByText(/requires 64 GB/i)).not.toBeInTheDocument()
+
+    fireEvent.change(resolution, { target: { value: '2048' } })
+    expect(resolution).toHaveValue('2048')
+    expect(screen.getByText(/trained up to 1024, so 2048/i)).toBeInTheDocument()
+    expect(screen.getByText(/2048 PX EXPERIMENTAL/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /generate model/i })).toBeInTheDocument()
   })
 
@@ -169,6 +181,124 @@ describe('Sculptor', () => {
       await waitFor(() =>
         expect(screen.getByTestId('viewer').dataset.url).toBe(`/api/jobs/${job.id}/download?v=222`))
       vi.useRealTimers()
+    })
+  })
+
+  describe('generation queue', () => {
+    const base = {
+      created_at: '2026-12-01T00:00:00Z', duration_seconds: 30,
+      image: { width: 1000, height: 500, size_bytes: 1000, format: 'PNG' },
+      settings: { resolution: 1024, target_faces: 300000 }, error: null, logs: [], memory_bytes: null,
+      has_model: false, can_resume: false, model_version: null, has_previous_model: false, detail: null,
+    }
+    const running = { ...base, id: 'run', status: 'running', stage: 'Generating shape', original_name: 'santa.png', queue_position: null }
+    const first = { ...base, id: 'q1', status: 'queued', stage: 'Queued', original_name: 'angel.png', queue_position: 1 }
+    const second = { ...base, id: 'q2', status: 'queued', stage: 'Queued', original_name: 'robot.png', queue_position: 2 }
+
+    function mockQueue(calls: { method: string; url: string; body?: unknown }[]) {
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        if (method !== 'GET') {
+          calls.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : undefined })
+          const reply = method === 'PUT' ? [{ ...second, queue_position: 1 }, { ...first, queue_position: 2 }] : { deleted: true }
+          return new Response(JSON.stringify(reply), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        }
+        const body = url.endsWith('/api/status') ? readySetup
+          : url.endsWith('/api/jobs') ? [second, running, first]
+            : { status: 'idle', logs: [] }
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }))
+    }
+
+    const names = () => Array.from(document.querySelectorAll('.queue-item .queue-copy b')).map((node) => node.textContent)
+
+    it('lists the running job and the queue in order under the Generate button', async () => {
+      mockQueue([])
+      render(<App />)
+
+      const queue = await screen.findByRole('region', { name: 'Generation queue' })
+      expect(queue).toHaveTextContent('santa.png')
+      expect(queue).toHaveTextContent('2 waiting')
+      await waitFor(() => expect(names()).toEqual(['angel.png', 'robot.png']))
+      expect(screen.getByText(/Generation running · 2 queued/)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /Add to queue/ })).toBeInTheDocument()
+    })
+
+    it('reorders with the move buttons and by dragging', async () => {
+      const calls: { method: string; url: string; body?: unknown }[] = []
+      mockQueue(calls)
+      render(<App />)
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Move robot.png up' }))
+      await waitFor(() => expect(calls).toHaveLength(1))
+      expect(calls[0]).toEqual({ method: 'PUT', url: '/api/queue', body: { order: ['q2', 'q1'] } })
+      await waitFor(() => expect(names()).toEqual(['robot.png', 'angel.png']))
+
+      // Drag robot (now first) below angel.
+      const [top, bottom] = Array.from(document.querySelectorAll('.queue-item'))
+      const dataTransfer = { setData: () => undefined, effectAllowed: '', dropEffect: '' }
+      fireEvent.dragStart(top, { dataTransfer })
+      fireEvent.dragOver(bottom, { dataTransfer, clientY: 10 })
+      fireEvent.drop(bottom, { dataTransfer })
+      await waitFor(() => expect(calls).toHaveLength(2))
+      expect(calls[1].body).toEqual({ order: ['q1', 'q2'] })
+    })
+
+    it('removes a queued job', async () => {
+      const calls: { method: string; url: string; body?: unknown }[] = []
+      mockQueue(calls)
+      render(<App />)
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Remove angel.png from the queue' }))
+      await waitFor(() => expect(calls).toEqual([{ method: 'DELETE', url: '/api/jobs/q1', body: undefined }]))
+      await waitFor(() => expect(names()).toEqual(['robot.png']))
+    })
+  })
+
+  describe('viewer tools', () => {
+    const job = {
+      id: '22222222-2222-2222-2222-222222222222', status: 'completed', stage: 'Complete',
+      created_at: '2026-12-01T00:00:00Z', duration_seconds: 900, original_name: 'angel.png',
+      image: { width: 1000, height: 500, size_bytes: 1000, format: 'PNG' },
+      settings: {}, error: null, logs: [], memory_bytes: null, has_model: true, can_resume: false,
+      model_version: 1, has_previous_model: false, detail: null,
+    }
+
+    function mockOneJob() {
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        const body = url.endsWith('/api/status') ? readySetup
+          : url.endsWith('/api/jobs') ? [job]
+            : { status: 'idle', logs: [] }
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }))
+    }
+
+    it('toggles the texture off and on', async () => {
+      mockOneJob()
+      render(<App />)
+      const viewer = await screen.findByTestId('viewer')
+      expect(viewer.dataset.texture).toBe('true')
+      fireEvent.click(screen.getByRole('button', { name: 'Hide texture' }))
+      expect(screen.getByTestId('viewer').dataset.texture).toBe('false')
+      fireEvent.click(screen.getByRole('button', { name: 'Show texture' }))
+      expect(screen.getByTestId('viewer').dataset.texture).toBe('true')
+    })
+
+    it('enters sculpt mode with the toolbar and shortcuts, and leaves it again', async () => {
+      mockOneJob()
+      render(<App />)
+      await screen.findByTestId('viewer')
+      expect(screen.queryByRole('toolbar', { name: 'Sculpt tools' })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: /Sculpt/ }))
+      expect(screen.getByRole('toolbar', { name: 'Sculpt tools' })).toBeInTheDocument()
+      expect(screen.getByTestId('viewer').dataset.sculpt).toBe('true')
+      fireEvent.keyDown(window, { key: '4' })
+      expect(screen.getByRole('radio', { name: /Thin/ })).toHaveAttribute('aria-checked', 'true')
+      fireEvent.click(screen.getByRole('button', { name: /Sculpt/ }))
+      expect(screen.queryByRole('toolbar', { name: 'Sculpt tools' })).not.toBeInTheDocument()
+      expect(screen.getByTestId('viewer').dataset.sculpt).toBe('false')
     })
   })
 })
