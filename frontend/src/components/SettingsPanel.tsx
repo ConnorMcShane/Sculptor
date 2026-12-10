@@ -6,7 +6,7 @@ import {
   HardDrive,
   SlidersHorizontal,
 } from 'lucide-react'
-import type { GenerationSettings, SetupStatus } from '../api'
+import type { GenerationSettings, SetupStatus, ShapeResolution } from '../api'
 import { NumberField } from '../NumberField'
 import { formatBytes } from '../format'
 
@@ -26,23 +26,25 @@ export function SettingsPanel({
           <SlidersHorizontal size={16} />
           <b>Parameters</b>
         </div>
-        <span>{settings.resolution === 512 ? '512 SAFE MODE' : `${settings.resolution} PX DEFAULT`}</span>
+        <span>{settings.resolution === 512 ? '512 SAFE MODE' : settings.resolution > 1024 ? `${settings.resolution} PX EXPERIMENTAL` : `${settings.resolution} PX DEFAULT`}</span>
       </div>
       <label className="field-label" htmlFor="resolution">
         Shape resolution{' '}
-        <span title="1024 gives finer shape detail and peaks around 13 to 17 GB. 512 is faster and uses less memory.">
+        <span title="1024 gives finer shape detail and peaks around 13 to 17 GB. 512 is faster and uses less memory. 1536 and 2048 are experimental: the model was trained up to 1024, and they need much more memory and time.">
           ⓘ
         </span>
       </label>
       <select
         id="resolution"
         value={settings.resolution}
-        onChange={(event) => updateSetting('resolution', Number(event.target.value) as 512 | 1024)}
+        onChange={(event) => updateSetting('resolution', Number(event.target.value) as ShapeResolution)}
       >
         <option value={512}>512 · faster, less memory</option>
         <option value={1024}>
           1024 · default (more memory)
         </option>
+        <option value={1536}>1536 · experimental</option>
+        <option value={2048}>2048 · experimental, very heavy</option>
       </select>
       {settings.resolution === 1024 && (
         <div className="input-tip">
@@ -50,6 +52,17 @@ export function SettingsPanel({
           <p>
             1024 peaks around 13 to 17 GB of unified memory ({formatBytes(setup.system.memory_total_bytes)} on this Mac).
             If it runs out of memory, retry at 512.
+          </p>
+        </div>
+      )}
+      {settings.resolution > 1024 && (
+        <div className="input-tip">
+          <CircleAlert size={15} />
+          <p>
+            Experimental. The model was trained up to 1024, so {settings.resolution} may or may not add real detail.
+            It makes about {settings.resolution === 2048 ? 4 : 2}× the shape tokens of 1024 and may run out of
+            memory ({formatBytes(setup.system.memory_total_bytes)} on this Mac) or take much longer. To keep the
+            extra detail, set the watertight grid to Off or 1024 in Advanced options.
           </p>
         </div>
       )}

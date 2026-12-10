@@ -1,3 +1,6 @@
+/** Shape grid resolution. 1536 and 2048 are experimental. */
+export type ShapeResolution = 512 | 1024 | 1536 | 2048
+
 export type SetupStatus = {
   ready: boolean
   system: {
@@ -41,7 +44,7 @@ export type SetupStatus = {
 }
 
 export type GenerationSettings = {
-  resolution: 512 | 1024
+  resolution: ShapeResolution
   texture_size: 1024 | 2048 | 4096
   target_faces: number
   quantize: 0 | 4 | 8

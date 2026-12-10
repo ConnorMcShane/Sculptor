@@ -71,7 +71,8 @@ app.add_middleware(
 
 
 class GenerationSettings(BaseModel):
-    resolution: Literal[512, 1024] = 1024
+    # 1536 and 2048 are experimental: same model, finer grid, about 2x and 4x the tokens of 1024.
+    resolution: Literal[512, 1024, 1536, 2048] = 1024
     texture_size: Literal[1024, 2048, 4096] = 1024
     target_faces: int = Field(default=500_000, ge=10_000, le=1_000_000)
     quantize: Literal[0, 4, 8] = 0

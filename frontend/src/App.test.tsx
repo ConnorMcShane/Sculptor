@@ -98,6 +98,11 @@ describe('Sculptor', () => {
     expect(resolution).toHaveValue('1024')
     expect(screen.getAllByText(/peaks around 13 to 17 GB/i).length).toBeGreaterThan(0)
     expect(screen.queryByText(/requires 64 GB/i)).not.toBeInTheDocument()
+
+    fireEvent.change(resolution, { target: { value: '2048' } })
+    expect(resolution).toHaveValue('2048')
+    expect(screen.getByText(/trained up to 1024, so 2048/i)).toBeInTheDocument()
+    expect(screen.getByText(/2048 PX EXPERIMENTAL/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /generate model/i })).toBeInTheDocument()
   })
 

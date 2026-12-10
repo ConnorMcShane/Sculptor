@@ -108,6 +108,14 @@ def test_1024_resolution_is_not_gated_by_total_memory(monkeypatch, tmp_path: Pat
     assert "5 GB" in error.value.detail
 
 
+def test_experimental_resolutions_pass_through_and_others_are_rejected(tmp_path: Path) -> None:
+    for resolution in (1536, 2048):
+        settings = main.GenerationSettings(resolution=resolution).model_dump()
+        assert settings["resolution"] == resolution
+    with pytest.raises(ValueError):
+        main.GenerationSettings(resolution=4096)
+
+
 def test_stl_export_reports_watertight_diagnostics(tmp_path: Path, monkeypatch) -> None:
     import trimesh
 
