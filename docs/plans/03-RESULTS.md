@@ -150,3 +150,29 @@ located (IoU 0.29) and need more test images.
 - Frontend: `npx tsc -b` passes; `npx vitest run` → **68 passed, 2 skipped** (same
   as before); `npm run build` succeeds.
 - Runners are looked up by kind in `JobManager.runners`; only `shape` is registered.
+
+## Step 2: image jobs (backend)
+
+- `POST /api/images` (prompt, 0–3 refs, count 1–4, seed, size 512/768/1024, aspect
+  1:1/3:4/2:3), `GET /api/jobs/{id}/candidates/{n}`, `POST .../candidates/{n}/use`,
+  setup status under `/api/status` as `image`, and `POST /api/setup/image` running
+  `scripts/setup_image_model.sh`.
+- Backend tests: `python -m pytest tests -q` → **70 passed** (54 before; 15 new
+  in `tests/test_images.py`). The new tests run a fake `mflux` as a real process:
+  - prompt-only job makes `count` candidates with `mflux-generate-flux2` and the model path;
+  - seeds are consecutive (100, 101, 102);
+  - references switch to `mflux-generate-flux2-edit` with every ref in `--image-paths`;
+  - an image job waits behind a running shape job;
+  - cancel kills the fake process and the next job starts;
+  - 4 refs, empty or 2001-character prompt, count 0 or 5, size 2048 and bad aspect → 422;
+  - `use` makes a `shape` job whose `original.png` is byte-identical to the candidate;
+  - image sizes and aspects round to multiples of 16.
+- Real binary check (512 px, 4 steps, scratch folder, not the app data):
+  `mflux-generate-flux2` 31.5 s, 2.42 GB peak; `mflux-generate-flux2-edit` with
+  the angel reference 117 s, 2.36 GB peak. Both accepted the argument lists.
+  The real edit run put `--image-paths` before `--output`; the code puts it last.
+  Both are valid for argparse, but that exact order was not run on the real binary.
+- Deviation from the plan: `SCULPTOR_MFLUX_BIN` names the **folder** holding
+  the `mflux-generate-flux2` and `-edit` commands, not one binary, because both
+  commands are needed.
+- Frontend unchanged: `tsc` clean, 68 tests pass.

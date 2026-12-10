@@ -10,6 +10,8 @@ import time
 import uuid
 import zipfile
 import json
+import secrets
+from io import BytesIO
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -163,8 +165,55 @@ def _job_dir(job_id: str) -> Path:
     return path
 
 
-JOB_KINDS = ("shape",)  # Step 2 adds "image" and Step 6 adds "edit".
+JOB_KINDS = ("shape", "image")  # Step 6 adds "edit".
 DEFAULT_JOB_KIND = "shape"
+# Local image making (FLUX.2 klein 4B, 4-bit). SCULPTOR_MFLUX_BIN names the folder
+# that holds the mflux-generate-flux2 and -edit commands; tests point it at fakes.
+IMAGE_VENV_BIN = PROJECT_ROOT / ".image-venv" / "bin"
+IMAGE_STEPS = 4              # klein is distilled for 4 steps
+IMAGE_SIZES = (512, 768, 1024)
+IMAGE_ASPECTS = {"1:1": (1, 1), "3:4": (3, 4), "2:3": (2, 3)}
+IMAGE_MAX_COUNT = 4
+IMAGE_MAX_REFS = 3
+PROMPT_MAX_CHARACTERS = 2000
+
+
+def _mflux_bin_dir() -> Path:
+    return Path(os.environ.get("SCULPTOR_MFLUX_BIN", IMAGE_VENV_BIN)).expanduser()
+
+
+def _image_model_dir() -> Path:
+    return DATA_ROOT / "models" / "flux2-klein-4b-q4"
+
+
+def inspect_image_setup() -> dict[str, Any]:
+    runtime = (_mflux_bin_dir() / "mflux-generate-flux2").is_file()
+    model = (_image_model_dir() / "mflux_model.json").is_file()
+    return {"ready": runtime and model, "runtime_installed": runtime, "model_saved": model}
+
+
+def image_dimensions(size: int, aspect: str) -> tuple[int, int]:
+    """Width and height for a size (the longest side) and aspect, rounded to multiples of 16."""
+    width_ratio, height_ratio = IMAGE_ASPECTS[aspect]
+    longest = max(width_ratio, height_ratio)
+    width = max(16, round(size * width_ratio / longest / 16) * 16)
+    height = max(16, round(size * height_ratio / longest / 16) * 16)
+    return width, height
+
+
+def _outputs_ready(job: dict[str, Any]) -> bool:
+    """Whether a job has everything it was asked to make on disk."""
+    directory = JOBS_ROOT / job["id"]
+    if job.get("kind", DEFAULT_JOB_KIND) == "image":
+        count = int((job.get("settings") or {}).get("count", 0))
+        return count > 0 and all((directory / "candidates" / f"c{n}.png").is_file() for n in range(1, count + 1))
+    return (directory / "model.glb").is_file()
+
+
+def _candidate_numbers(job: dict[str, Any]) -> list[int]:
+    count = int((job.get("settings") or {}).get("count", 0))
+    directory = JOBS_ROOT / job["id"] / "candidates"
+    return [n for n in range(1, count + 1) if (directory / f"c{n}.png").is_file()]
 
 
 def _read_registry() -> dict[str, dict[str, Any]]:
@@ -197,6 +246,7 @@ def _process_matches(job: dict[str, Any]) -> bool:
         return False
     is_pixal_command = any(name in command for name in (
         "generate_pixal3d.py", "resume_pixal3d.py", "sculptor_ext.detail_input",
+        "mflux-generate-flux2",
     ))
     return is_pixal_command and job["id"] in command
 
@@ -249,7 +299,9 @@ class JobManager:
         self.starting: set[str] = set()
         self.jobs = _read_registry()
         # Runner per job kind. Each takes (job_id, input_path) and runs the job to the end.
-        self.runners: dict[str, Callable[[str, Path], None]] = {"shape": self._run}
+        self.runners: dict[str, Callable[[str, Path | None], None]] = {
+            "shape": self._run, "image": self._run_images,
+        }
         self.recover()
 
     def save(self) -> None:
@@ -260,12 +312,12 @@ class JobManager:
         for job in self.jobs.values():
             if job.get("status") != "running":
                 continue
-            if job.get("pid") is None and not job.get("phase") and not (JOBS_ROOT / job["id"] / "model.glb").is_file():
+            if job.get("pid") is None and not job.get("phase") and not _outputs_ready(job):
                 # Dequeued but never launched before the server stopped: queue it again, first.
                 job.update(status="queued", stage="Queued", started_at=None, queue_rank=-1)
             elif _process_matches(job):
                 job["stage"] = "Recovered running process"
-            elif (JOBS_ROOT / job["id"] / "model.glb").is_file():
+            elif _outputs_ready(job):
                 job.update(status="completed", stage="Complete", finished_at=_now())
                 if job.get("phase"):
                     job.update(phase=None, error="Region refinement was interrupted; the previous model is unchanged.")
@@ -287,6 +339,8 @@ class JobManager:
                     if job.get("phase") and (JOBS_ROOT / job["id"] / "model.glb").is_file():
                         job.update(status="completed", stage="Complete", phase=None, finished_at=_now(),
                                    error="Region refinement was interrupted; the previous model is unchanged.")
+                    elif job.get("kind") == "image" and _outputs_ready(job):
+                        job.update(status="completed", stage="Complete", finished_at=_now())
                     else:
                         job.update(status="failed", stage="Interrupted", finished_at=_now())
                         job["error"] = "The inference process is no longer running."
@@ -332,6 +386,128 @@ class JobManager:
         self.dispatch()
         return self.public(job)
 
+    def create_image(
+        self,
+        prompt: str,
+        refs: list[tuple[bytes, str]],
+        count: int,
+        size: int,
+        aspect: str,
+        seed: int | None,
+    ) -> dict[str, Any]:
+        """Add an image job to the queue. It makes `count` candidates, one run each."""
+        setup = inspect_image_setup()
+        if not setup["ready"]:
+            raise HTTPException(409, {"message": "Set up the image model before making images.", "image": setup})
+        if shutil.disk_usage(DATA_ROOT.parent).free < MIN_GENERATION_DISK_BYTES:
+            raise HTTPException(507, "Free at least 2 GB of disk space before making images.")
+
+        job_id = str(uuid.uuid4())
+        job_dir = JOBS_ROOT / job_id
+        job_dir.mkdir(parents=True)
+        (job_dir / "candidates").mkdir()
+        (job_dir / "prompt.txt").write_text(prompt)
+        if refs:
+            (job_dir / "refs").mkdir()
+            for number, (content, suffix) in enumerate(refs, start=1):
+                (job_dir / "refs" / f"ref{number}{suffix}").write_bytes(content)
+        width, height = image_dimensions(size, aspect)
+        settings = {
+            "prompt": prompt, "count": count, "size": size, "aspect": aspect,
+            "width": width, "height": height, "steps": IMAGE_STEPS, "refs": len(refs),
+            # A chosen seed is kept exactly; otherwise one is picked now and recorded.
+            "seed": seed if seed is not None else secrets.randbelow(2**31),
+        }
+        (job_dir / "settings.json").write_text(json.dumps(settings, indent=2))
+        job = {
+            "id": job_id,
+            "kind": "image",
+            "status": "queued",
+            "stage": "Queued",
+            "created_at": _now(),
+            "started_at": None,
+            "finished_at": None,
+            "duration_seconds": None,
+            "pid": None,
+            "original_name": prompt[:60],
+            "image": None,
+            "settings": settings,
+            "error": None,
+        }
+        with self.lock:
+            ranks = [item.get("queue_rank", 0) for item in self.queued()]
+            job["queue_rank"] = max(ranks) + 1 if ranks else 0
+            self.jobs[job_id] = job
+            self.save()
+        self.dispatch()
+        return self.public(job)
+
+    def _image_command(self, job: dict[str, Any], index: int) -> list[str]:
+        settings = job["settings"]
+        job_dir = JOBS_ROOT / job["id"]
+        refs = sorted((job_dir / "refs").glob("ref*")) if (job_dir / "refs").is_dir() else []
+        binary = "mflux-generate-flux2-edit" if refs else "mflux-generate-flux2"
+        command = [
+            str(_mflux_bin_dir() / binary),
+            "--model", str(_image_model_dir()),
+            "--prompt", settings["prompt"],
+            "--width", str(settings["width"]), "--height", str(settings["height"]),
+            "--steps", str(settings["steps"]),
+            # Candidate n uses seed + n - 1, so a job's candidates are reproducible one by one.
+            "--seed", str(settings["seed"] + index - 1),
+            "--low-ram",
+            "--output", str(job_dir / "candidates" / f"c{index}.png"),
+        ]
+        if refs:
+            command.extend(["--image-paths", *map(str, refs)])
+        return command
+
+    def _run_images(self, job_id: str, _input_path: Path | None) -> None:
+        """Make each candidate in turn. Cancel stops after the running candidate."""
+        job = self.jobs[job_id]
+        count = job["settings"]["count"]
+        error: str | None = None
+        try:
+            env = os.environ.copy()
+            for index in range(1, count + 1):
+                if job.get("status") == "cancelled":
+                    break
+                command = self._image_command(job, index)
+                return_code = self._spawn(
+                    job, command, start_stage=f"Making image {index} of {count}",
+                    cwd=JOBS_ROOT / job_id, env=env,
+                )
+                with self.lock:
+                    self.processes.pop(job_id, None)
+                if job.get("status") == "cancelled":
+                    break
+                if return_code != 0 or not (JOBS_ROOT / job_id / "candidates" / f"c{index}.png").is_file():
+                    lines = _tail(_log_path(job_id))
+                    detail = next((line.strip() for line in reversed(lines) if line.strip()),
+                                  "No diagnostic output was captured.")
+                    error = _actionable_error(detail, lines)
+                    break
+            with self.lock:
+                self.processes.pop(job_id, None)
+                self.starting.discard(job_id)
+                job["finished_at"] = _now()
+                job["duration_seconds"] = round(time.time() - job["started_at"], 1)
+                if job.get("status") == "cancelled":
+                    job["stage"] = "Cancelled"
+                elif error is None and _outputs_ready(job):
+                    job.update(status="completed", stage="Complete", error=None)
+                else:
+                    job.update(status="failed", stage="Failed", error=error or "Not every image was written.")
+                self.save()
+        except Exception as failure:
+            with self.lock:
+                self.processes.pop(job_id, None)
+                self.starting.discard(job_id)
+                job.update(status="failed", stage="Failed", finished_at=_now(),
+                           error=f"Could not start the image model: {failure}")
+                self.save()
+        self.dispatch()
+
     def queued(self) -> list[dict[str, Any]]:
         """Queued jobs in the order they will run."""
         with self.lock:
@@ -361,12 +537,14 @@ class JobManager:
                     return
                 job = queue[0]
                 job_dir = JOBS_ROOT / job["id"]
-                input_path = next(job_dir.glob("original.*"), None)
-                if input_path is None:
-                    job.update(status="failed", stage="Failed", finished_at=_now(), queue_rank=None,
-                               error="The queued image is missing.")
-                    self.save()
-                    continue  # Try the next one.
+                input_path = None
+                if job.get("kind", DEFAULT_JOB_KIND) == "shape":
+                    input_path = next(job_dir.glob("original.*"), None)
+                    if input_path is None:
+                        job.update(status="failed", stage="Failed", finished_at=_now(), queue_rank=None,
+                                   error="The queued image is missing.")
+                        self.save()
+                        continue  # Try the next one.
                 if psutil.virtual_memory().available < MIN_AVAILABLE_MEMORY_BYTES:
                     if job.get("stage") != MEMORY_WAIT_STAGE:
                         job["stage"] = MEMORY_WAIT_STAGE
@@ -595,12 +773,23 @@ class JobManager:
             self.save()
         self.dispatch()
 
-    def _spawn(self, job: dict[str, Any], command: list[str], start_stage: str | None = None) -> int:
-        """Run one engine command for a job, recording its pid, and return its exit code."""
+    def _spawn(
+        self,
+        job: dict[str, Any],
+        command: list[str],
+        start_stage: str | None = None,
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+    ) -> int:
+        """Run one command for a job, recording its pid, and return its exit code.
+
+        Engine jobs run in the engine folder; image jobs pass their own cwd and env.
+        """
         job_id = job["id"]
         with _log_path(job_id).open("ab") as log:
             process = subprocess.Popen(
-                command, cwd=ENGINE_ROOT, env=_engine_env(), stdout=log,
+                command, cwd=cwd or ENGINE_ROOT, env=env or _engine_env(), stdout=log,
                 stderr=subprocess.STDOUT, start_new_session=True,
             )
             with self.lock:
@@ -700,6 +889,7 @@ class JobManager:
             "queue_position": queue_position,
             "can_resume": job.get("status") in {"failed", "cancelled"} and
                           (directory / "checkpoints" / "shape_latent.npz").is_file(),
+            "candidates": _candidate_numbers(job) if job.get("kind") == "image" else None,
         }
 
     def list(self) -> list[dict[str, Any]]:
@@ -741,6 +931,66 @@ async def create_job(image: UploadFile = File(...), settings: str = Form("{}")) 
     except ValidationError as error:
         raise HTTPException(422, error.errors()) from None
     return manager.create(content, metadata, parsed_settings)
+
+
+@app.post("/api/images")
+async def create_image_job(
+    prompt: str = Form(""),
+    count: int = Form(2),
+    size: int = Form(1024),
+    aspect: str = Form("3:4"),
+    seed: int | None = Form(None),
+    refs: list[UploadFile] = File(default=[]),
+) -> dict[str, Any]:
+    prompt = prompt.strip()
+    if not 1 <= len(prompt) <= PROMPT_MAX_CHARACTERS:
+        raise HTTPException(422, f"Write a prompt of 1 to {PROMPT_MAX_CHARACTERS} characters.")
+    if not 1 <= count <= IMAGE_MAX_COUNT:
+        raise HTTPException(422, f"Make between 1 and {IMAGE_MAX_COUNT} images.")
+    if size not in IMAGE_SIZES:
+        raise HTTPException(422, "Choose a size of 512, 768 or 1024.")
+    if aspect not in IMAGE_ASPECTS:
+        raise HTTPException(422, "Choose an aspect of 1:1, 3:4 or 2:3.")
+    if len(refs) > IMAGE_MAX_REFS:
+        raise HTTPException(422, f"Use at most {IMAGE_MAX_REFS} reference images.")
+    if seed is not None and seed < 0:
+        raise HTTPException(422, "The seed must be zero or more.")
+    reference_files: list[tuple[bytes, str]] = []
+    for upload in refs:
+        content, metadata = await validate_upload(upload)
+        reference_files.append((content, Path(metadata["filename"]).suffix.lower()))
+    return manager.create_image(prompt, reference_files, count, size, aspect, seed)
+
+
+def _image_candidate_path(job_id: str, index: int) -> Path:
+    job = manager.jobs.get(job_id)
+    if not job or job.get("kind") != "image":
+        raise HTTPException(404, "Image job not found.")
+    if not 1 <= index <= int((job.get("settings") or {}).get("count", 0)):
+        raise HTTPException(404, "No such candidate.")
+    path = JOBS_ROOT / job_id / "candidates" / f"c{index}.png"
+    if not path.is_file():
+        raise HTTPException(404, "This candidate has not been made yet.")
+    return path
+
+
+@app.get("/api/jobs/{job_id}/candidates/{index}")
+def get_candidate(job_id: str, index: int) -> FileResponse:
+    return FileResponse(_image_candidate_path(job_id, index), media_type="image/png")
+
+
+@app.post("/api/jobs/{job_id}/candidates/{index}/use")
+def use_candidate(job_id: str, index: int) -> dict[str, Any]:
+    """Start a normal Generate 3D job from one candidate, with the default settings."""
+    path = _image_candidate_path(job_id, index)
+    content = path.read_bytes()
+    with Image.open(BytesIO(content)) as image:
+        width, height, image_format = image.width, image.height, image.format
+    metadata = {
+        "filename": f"candidate-{index}.png", "width": width, "height": height,
+        "size_bytes": len(content), "format": image_format,
+    }
+    return manager.create(content, metadata, GenerationSettings())
 
 
 class QueueOrder(BaseModel):
@@ -1071,7 +1321,7 @@ async def validate_upload(upload: UploadFile) -> tuple[bytes, dict[str, Any]]:
 
 @app.get("/api/status")
 def status() -> dict[str, Any]:
-    return inspect_setup()
+    return {**inspect_setup(), "image": inspect_image_setup()}
 
 
 @app.post("/api/validate-image")
@@ -1096,11 +1346,16 @@ def _save_setup_state(state: dict[str, Any]) -> None:
     os.replace(temp, SETUP_STATE_PATH)
 
 
-def _setup_worker(kind: Literal["runtime", "download"]) -> None:
+SETUP_SCRIPTS = {
+    "runtime": "setup_runtime.sh",
+    "download": "download_models.sh",
+    "image": "setup_image_model.sh",
+}
+
+
+def _setup_worker(kind: Literal["runtime", "download", "image"]) -> None:
     global SETUP_PROCESS
-    script = PROJECT_ROOT / "scripts" / (
-        "setup_runtime.sh" if kind == "runtime" else "download_models.sh"
-    )
+    script = PROJECT_ROOT / "scripts" / SETUP_SCRIPTS[kind]
     env = os.environ.copy()
     if env.get("HFTOKEN") and not env.get("HF_TOKEN"):
         env["HF_TOKEN"] = env["HFTOKEN"]
@@ -1119,7 +1374,9 @@ def _setup_worker(kind: Literal["runtime", "download"]) -> None:
         with SETUP_LOCK:
             SETUP_PROCESS = None
             state = _setup_state()
-            if return_code == 0 and kind == "runtime":
+            if return_code == 0 and kind == "image":
+                message = "Image model ready."
+            elif return_code == 0 and kind == "runtime":
                 message = "Pixal3D runtime installed."
             elif return_code == 0:
                 message = "Download task finished. Check model status; DINOv3 may still require approval."
@@ -1140,7 +1397,7 @@ def _setup_worker(kind: Literal["runtime", "download"]) -> None:
             })
 
 
-def _start_setup(kind: Literal["runtime", "download"]) -> dict[str, Any]:
+def _start_setup(kind: Literal["runtime", "download", "image"]) -> dict[str, Any]:
     with SETUP_LOCK:
         current = _setup_state()
         process = SETUP_PROCESS
@@ -1162,6 +1419,11 @@ def setup_progress() -> dict[str, Any]:
 @app.post("/api/setup/runtime")
 def install_runtime() -> dict[str, Any]:
     return _start_setup("runtime")
+
+
+@app.post("/api/setup/image")
+def install_image_model() -> dict[str, Any]:
+    return _start_setup("image")
 
 
 @app.post("/api/setup/download")
