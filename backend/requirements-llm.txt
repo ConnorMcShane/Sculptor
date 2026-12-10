@@ -1,0 +1,6 @@
+# LLM venv (.llm-venv): local Qwen3.5-9B via mlx-vlm, plus the renderer.
+mlx-vlm==0.8.4
+moderngl==5.13.0
+trimesh==5.2.4
+manifold3d==4.0.0
+pillow==13.0.0
