@@ -97,10 +97,10 @@ Press **Sculpt** in the viewer toolbar to touch up a model by painting on it. Dr
 | Contract | 2 | Pulls the surface towards the centre of the mesh. |
 | Thicken | 3 | Moves the surface outwards along its normals. |
 | Thin | 4 | Moves the surface inwards along its normals. |
-| Smooth | 5 | Evens out bumps (Taubin smoothing, so the shape does not shrink). Hold **S** to smooth with any brush. |
+| Smooth | 5 | Flattens bumps, ridges, steps and folds narrower than about half the brush, and keeps the broader curves. To blend in a seam, use a brush about three times as wide as the seam and run along it a few times. Hold **S** to smooth with any brush. |
 | Normalize | 6 | Moves the surface towards the mean distance from the centre under the brush. |
 
-- **Brush size:** `[` and `]`, or Shift + scroll. Plain scroll still zooms.
+- **Brush size:** `[` and `]`, or Shift + scroll. Plain scroll still zooms, towards the point under the pointer.
 - **Strength:** `-` and `+`.
 - **Falloff:** Smooth, Linear or Sharp.
 - **Centre:** the centre of the model's bounding box, or the object origin.

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { SculptHistory } from './history'
 import { SculptMesh, falloffWeight } from './SculptMesh'
 import type { BrushKind, DabSettings, Falloff } from './SculptMesh'
-import { awkwardMatrix, bake, cylinder, irregularSphere, lowPolyIrregular, uvSphere } from './testMeshes'
+import { awkwardMatrix, bake, cylinder, finPlane, irregularSphere, lowPolyIrregular, seamSphere, uvSphere } from './testMeshes'
 import type { TestMesh } from './testMeshes'
 
 function make(mesh: TestMesh, matrix?: number[]) {
@@ -162,7 +162,7 @@ describe('Smooth and Normalize', () => {
     expect(roughAfter).toBeLessThan(roughBefore * 0.8)
   })
 
-  it('Smooth keeps the overall size (Taubin, little shrinkage)', () => {
+  it('Smooth keeps the overall size (little shrinkage)', () => {
     const mesh = make(uvSphere(1, 64, 48))
     const point = surfacePoint(mesh, [0, 0, 1])
     const region = mesh.verticesWithin(point, 0.3)
@@ -171,6 +171,62 @@ describe('Smooth and Normalize', () => {
     const after = worldPositions(mesh)
     const shrink = Array.from(region, (v) => radial(mesh, before, v) - radial(mesh, after, v))
     expect(Math.max(...shrink)).toBeLessThan(0.005)
+  })
+
+  it('Smooth blends a merge seam (ridge plus step) into the surface', () => {
+    const mesh = make(seamSphere())
+    // Deviation of the radius from a straight ramp across the seam, on the front.
+    const seamDeviation = () => {
+      const w = new Float64Array(3)
+      const rows: [number, number][] = []
+      for (let v = 0; v < mesh.vertexCount; v++) {
+        mesh.worldPosition(v, w)
+        if (w[2] < 0.97) continue
+        const r = Math.hypot(w[0], w[1], w[2])
+        rows.push([Math.asin(w[1] / r), r])
+      }
+      const mean = (at: number) => {
+        const near = rows.filter(([lat]) => Math.abs(lat - at) < 0.01)
+        return near.reduce((a, [, r]) => a + r, 0) / near.length
+      }
+      const lo = mean(-0.12), hi = mean(0.12)
+      let worst = 0
+      for (const [lat, r] of rows) {
+        if (Math.abs(lat) > 0.1) continue
+        worst = Math.max(worst, Math.abs(r - (lo + ((hi - lo) * (lat + 0.12)) / 0.24)))
+      }
+      return worst
+    }
+    const before = seamDeviation()
+    for (let pass = 0; pass < 3; pass++) {
+      mesh.beginStroke()
+      for (let a = -0.25; a <= 0.25; a += 0.02) {
+        mesh.dab([Math.sin(a), 0, Math.cos(a)], settings('smooth', { radius: 0.25, strength: 0.5 }))
+      }
+      mesh.endStroke()
+    }
+    expect(before).toBeGreaterThan(0.011)
+    expect(seamDeviation()).toBeLessThan(before * 0.2)
+  })
+
+  it('Smooth retracts a thin fin (a fold with opposite-facing sides)', () => {
+    const mesh = make(finPlane())
+    const finHeight = () => {
+      let top = 0
+      const w = new Float64Array(3)
+      for (let v = 0; v < mesh.vertexCount; v++) {
+        mesh.worldPosition(v, w)
+        if (Math.abs(w[0]) < 0.2) top = Math.max(top, w[2])
+      }
+      return top
+    }
+    const before = finHeight()
+    for (let pass = 0; pass < 3; pass++) {
+      mesh.beginStroke()
+      for (let x = -0.4; x <= 0.4; x += 0.04) mesh.dab([x, 0, 0.1], settings('smooth', { radius: 0.3, strength: 0.5 }))
+      mesh.endStroke()
+    }
+    expect(finHeight()).toBeLessThan(before * 0.5)
   })
 
   it('Normalize reduces the variance of radial distance', () => {

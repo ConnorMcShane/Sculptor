@@ -135,12 +135,12 @@ function LoadedModel({
       <directionalLight position={[4, 6, 5]} intensity={3.2} color="#fff6e8" />
       <directionalLight position={[-4, 2, -3]} intensity={1.5} color={lightColors[light]} />
       <gridHelper args={[5, 25, '#42484a', '#303638']} position={[0, -0.001, 0]} />
-      <Bounds fit clip observe margin={1.35}>
+      <Bounds fit clip margin={1.35}>
         <Center top>
           <primitive object={object} />
         </Center>
       </Bounds>
-      <OrbitControls ref={controls} makeDefault enableDamping enablePan minDistance={1.2} maxDistance={9} />
+      <OrbitControls ref={controls} makeDefault enableDamping enablePan zoomToCursor minDistance={0.05} maxDistance={9} />
       {sculpt?.enabled && (
         <SculptController session={sculpt.session} settings={sculpt.settings} onResizeSteps={sculpt.onResizeSteps} />
       )}

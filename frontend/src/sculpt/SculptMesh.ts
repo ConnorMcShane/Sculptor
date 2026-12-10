@@ -35,11 +35,21 @@ export type StrokeRecord = {
 export const MOVE_RATE = 0.03
 /** Share of the gap to the mean radius closed per dab at full strength. */
 export const NORMALIZE_RATE = 0.3
-/** Taubin smoothing factors per dab at full strength (shrink, then inflate). */
-export const SMOOTH_LAMBDA = 0.5
-export const SMOOTH_MU = -0.53
-/** Taubin iterations per dab. */
-export const SMOOTH_ITERATIONS = 3
+/** Smoothing kernel radius as a share of the brush radius. */
+export const SMOOTH_KERNEL_SHARE = 0.5
+/** Curvature-compensation kernel, as a multiple of the smoothing kernel. */
+export const SMOOTH_BASE_SCALE = 2
+/** The smoothing kernel is never narrower than this many mean edge lengths. */
+const SMOOTH_KERNEL_EDGES = 2.5
+/** Share of the surface's deviation from its blurred shape removed per dab at full strength. */
+export const SMOOTH_RATE = 0.5
+/** Share of the 1-ring tangential relaxation applied alongside. */
+const SMOOTH_RELAX = 0.5
+/** Opposite-facing kernel weight share where fold handling starts and is complete. */
+const SMOOTH_FOLD_START = 0.1
+const SMOOTH_FOLD_FULL = 0.4
+/** Kernel samples aimed for within each kernel; denser meshes are subsampled. */
+const SMOOTH_SAMPLES = 24
 /** No vertex moves more than this share of the radius in one dab. */
 export const MAX_DAB_SHARE = 0.25
 /** A query covering more cells than this scans every vertex instead. */
@@ -112,6 +122,25 @@ function hashCell(x: number, y: number, z: number, mask: number): number {
   return (Math.imul(x, 73856093) ^ Math.imul(y, 19349663) ^ Math.imul(z, 83492791)) & mask
 }
 
+/** Share of fold behaviour for a given share of opposite-facing kernel weight. */
+function foldShare(opposite: number): number {
+  const x = Math.min(1, Math.max(0, (opposite - SMOOTH_FOLD_START) / (SMOOTH_FOLD_FULL - SMOOTH_FOLD_START)))
+  return x * x * (3 - 2 * x)
+}
+
+/** Kernel samples bucketed in a world-space hash grid (see SculptMesh.sampleGrid). */
+interface SampleGrid {
+  /** Pool entries sampled. */
+  samples: Int32Array
+  /** Cell size, equal to the kernel radius. */
+  cell: number
+  mask: number
+  start: Int32Array
+  items: Int32Array
+  stamp: Int32Array
+  tick: number
+}
+
 /** Build a compressed adjacency (start offsets and items) from per-item counts. */
 function csrFromCounts(counts: Int32Array): Int32Array<ArrayBuffer> {
   const start = new Int32Array(counts.length + 1)
@@ -175,6 +204,8 @@ export class SculptMesh {
   private hits = new Int32Array(1024)
   private weights = new Float32Array(1024)
   private scratch = new Float64Array(3072)
+  /** Mean world-space edge length of the original shape, measured on first use. */
+  private worldEdge = -1
   private readonly current = new Float64Array(3)
 
   constructor(
@@ -312,6 +343,7 @@ export class SculptMesh {
   setMatrix(matrixWorld: ArrayLike<number>) {
     this.matrix = Float64Array.from(matrixWorld)
     this.inverse = invertAffine(this.matrix)
+    this.worldEdge = -1
     this.updateCentre()
   }
 
@@ -391,12 +423,14 @@ export class SculptMesh {
     const own = !this.stroking
     if (own) this.beginStroke()
     this.ensureCellSize(radius)
-    const count = this.select(centre, radius, settings.falloff)
-    if (count > 0) {
-      if (settings.brush === 'smooth') this.smooth(count, strength)
-      else this.displace(count, settings.brush, radius, strength)
-      this.updateNormalsAround(count)
+    let count: number
+    if (settings.brush === 'smooth') {
+      count = this.smooth(centre, radius, strength, settings.falloff)
+    } else {
+      count = this.select(centre, radius, settings.falloff)
+      if (count > 0) this.displace(count, settings.brush, radius, strength)
     }
+    if (count > 0) this.updateNormalsAround(count)
     if (own) this.endStroke()
     return count
   }
@@ -550,6 +584,20 @@ export class SculptMesh {
     for (let t = 0; t < f.length / 3; t += step) {
       const a = f[3 * t], b = f[3 * t + 1]
       total += Math.hypot(p[3 * a] - p[3 * b], p[3 * a + 1] - p[3 * b + 1], p[3 * a + 2] - p[3 * b + 2])
+      count++
+    }
+    return count ? total / count : 0
+  }
+
+  /** Mean world-space edge length of the starting shape, from a sample of faces. */
+  private meanWorldEdgeLength(): number {
+    let total = 0, count = 0
+    const f = this.faces, p = this.original, e = this.matrix
+    const step = Math.max(1, Math.floor(f.length / 3 / 20000))
+    for (let t = 0; t < f.length / 3; t += step) {
+      const a = 3 * f[3 * t], b = 3 * f[3 * t + 1]
+      const x = p[a] - p[b], y = p[a + 1] - p[b + 1], z = p[a + 2] - p[b + 2]
+      total += Math.hypot(e[0] * x + e[4] * y + e[8] * z, e[1] * x + e[5] * y + e[9] * z, e[2] * x + e[6] * y + e[10] * z)
       count++
     }
     return count ? total / count : 0
@@ -758,49 +806,195 @@ export class SculptMesh {
   }
 
   /**
-   * Taubin smoothing over the brush region: a shrinking Laplacian step, then an
-   * inflating one. Neighbour averaging commutes with affine transforms, so it
-   * runs in local space and gives the same world result.
+   * Smoothing at the brush's own scale. Each vertex is compared with a
+   * weighted average of the surface within a kernel of half the brush radius
+   * and moved along its normal to remove the difference. That difference,
+   * averaged over a kernel twice as wide, is subtracted first (a difference of
+   * Gaussians), so evenly curved surfaces keep their shape while bumps, ridges
+   * and steps narrower than the brush are flattened. Where the kernel also
+   * holds surface facing the other way (a fold or fin, as region merges can
+   * leave), the vertex is pulled to the plain 3D average instead, which
+   * collapses and retracts the fold. A tangential 1-ring relaxation keeps the
+   * triangles even. Kernel averages use a subsample of the surface sized to
+   * the kernel, so the cost per vertex does not grow with mesh density.
+   * Leaves the moved vertices in hits[0..count) for the normal update and
+   * returns count.
    */
-  private smooth(count: number, strength: number) {
-    this.scratch = this.scratch.length >= 3 * count ? this.scratch : new Float64Array(3 * count * 2)
-    const next = this.scratch
-    const factors: number[] = []
-    for (let k = 0; k < SMOOTH_ITERATIONS; k++) factors.push(SMOOTH_LAMBDA, SMOOTH_MU)
-    for (const factor of factors) {
-      for (let s = 0; s < count; s++) {
-        const v = this.hits[s]
-        const a = this.nbStart[v], b = this.nbStart[v + 1]
-        const px = this.positions[3 * v], py = this.positions[3 * v + 1], pz = this.positions[3 * v + 2]
-        if (b === a) {
-          next[3 * s] = px; next[3 * s + 1] = py; next[3 * s + 2] = pz
-          continue
+  private smooth(centre: ArrayLike<number>, radius: number, strength: number, falloff: Falloff): number {
+    if (!(this.worldEdge >= 0)) this.worldEdge = this.meanWorldEdgeLength()
+    const kernel = Math.max(SMOOTH_KERNEL_SHARE * radius, SMOOTH_KERNEL_EDGES * this.worldEdge)
+    const wide = kernel * SMOOTH_BASE_SCALE
+    // Hits need wide averages of offsets, and each offset needs a kernel around it.
+    const reach = radius + wide + kernel
+    const poolCount = this.select(centre, reach, falloff, true)
+    if (poolCount === 0) return 0
+    const pool = this.hits.slice(0, poolCount)
+    // Pool entries are spread over a ball of radius reach; a kernel of radius k
+    // covers about (k / reach)^2 of them on a surface. Samples are chosen by
+    // vertex index, so the choice does not depend on grid order or transform.
+    const strideFor = (k: number) => Math.max(1, Math.floor((poolCount * (k / reach) ** 2) / SMOOTH_SAMPLES))
+    const fineStride = strideFor(kernel), coarseStride = strideFor(wide)
+    const pos = new Float64Array(3 * poolCount)
+    const nrm = new Float64Array(3 * poolCount)
+    const weight = new Float32Array(poolCount)
+    const used = new Uint8Array(poolCount)
+    const w = new Float64Array(3)
+    const r2 = radius * radius
+    const near2 = (radius + wide) ** 2
+    const e = this.matrix, p = this.positions
+    let hitCount = 0
+    for (let s = 0; s < poolCount; s++) {
+      const v = pool[s]
+      const x = p[3 * v], y = p[3 * v + 1], z = p[3 * v + 2]
+      const wx = e[0] * x + e[4] * y + e[8] * z + e[12]
+      const wy = e[1] * x + e[5] * y + e[9] * z + e[13]
+      const wz = e[2] * x + e[6] * y + e[10] * z + e[14]
+      const dx = wx - centre[0], dy = wy - centre[1], dz = wz - centre[2]
+      const d2 = dx * dx + dy * dy + dz * dz
+      let flags = v % fineStride === 0 ? 1 : 0
+      if (d2 < near2 && v % coarseStride === 0) flags |= 2
+      if (d2 < r2) {
+        weight[s] = falloffWeight(falloff, Math.sqrt(d2) / radius)
+        if (weight[s] > 0) { hitCount++; flags |= 4 }
+      }
+      used[s] = flags
+      if (!flags) continue
+      pos[3 * s] = wx; pos[3 * s + 1] = wy; pos[3 * s + 2] = wz
+      this.worldNormal(v, w)
+      nrm.set(w, 3 * s)
+    }
+    if (hitCount === 0) return 0
+
+    const fine = this.sampleGrid(pos, kernel, used, 1)
+    const coarse = this.sampleGrid(pos, wide, used, 2)
+
+    /** Kernel-weighted mean over a sample grid near pool entry s: of value[k], or of the normal offset when value is null. */
+    const kernelMean = (s: number, grid: SampleGrid, value: Float64Array | null, fold: Float64Array | null = null): number => {
+      const px = pos[3 * s], py = pos[3 * s + 1], pz = pos[3 * s + 2]
+      const nx = nrm[3 * s], ny = nrm[3 * s + 1], nz = nrm[3 * s + 2]
+      const size = grid.cell, inv = 1 / size
+      const k2 = size * size
+      const invK2 = 1 / k2
+      const cx = Math.floor(px * inv), cy = Math.floor(py * inv), cz = Math.floor(pz * inv)
+      const tick = ++grid.tick
+      let total = 0, sum = 0
+      let all = 0, opposite = 0, fx = 0, fy = 0, fz = 0
+      for (let ix = cx - 1; ix <= cx + 1; ix++) {
+        for (let iy = cy - 1; iy <= cy + 1; iy++) {
+          for (let iz = cz - 1; iz <= cz + 1; iz++) {
+            const key = hashCell(ix, iy, iz, grid.mask)
+            for (let c = grid.start[key]; c < grid.start[key + 1]; c++) {
+              const k = grid.items[c]
+              if (grid.stamp[k] === tick) continue
+              grid.stamp[k] = tick
+              const u = grid.samples[k]
+              const dx = pos[3 * u] - px, dy = pos[3 * u + 1] - py, dz = pos[3 * u + 2] - pz
+              const d2 = dx * dx + dy * dy + dz * dz
+              if (d2 >= k2) continue
+              // Smooth compact weight, zero at the kernel edge, so a sample
+              // entering or leaving the kernel does not make the average jump.
+              const q = 1 - d2 * invK2
+              const facing = nx * nrm[3 * u] + ny * nrm[3 * u + 1] + nz * nrm[3 * u + 2]
+              if (fold) {
+                const h = q * q
+                all += h
+                if (facing < 0) opposite += h
+                fx += h * dx; fy += h * dy; fz += h * dz
+              }
+              // Facing samples only, so the kernel does not reach through thin parts.
+              if (facing <= 0) continue
+              const g = q * q * facing
+              total += g
+              sum += g * (value ? value[k] : nx * dx + ny * dy + nz * dz)
+            }
+          }
         }
+      }
+      if (fold) {
+        fold[0] = all > 0 ? fx / all : 0
+        fold[1] = all > 0 ? fy / all : 0
+        fold[2] = all > 0 ? fz / all : 0
+        fold[3] = all > 0 ? opposite / all : 0
+      }
+      return total > 0 ? sum / total : 0
+    }
+
+    // Offset from the blurred surface at each coarse sample, for the compensation.
+    const coarseOffset = new Float64Array(coarse.samples.length)
+    for (let k = 0; k < coarse.samples.length; k++) coarseOffset[k] = kernelMean(coarse.samples[k], fine, null)
+
+    this.scratch = this.scratch.length >= 3 * hitCount ? this.scratch : new Float64Array(3 * hitCount * 2)
+    const target = this.scratch
+    const moved = new Int32Array(hitCount)
+    const maxMove = radius * MAX_DAB_SHARE
+    const ring = new Float64Array(3)
+    const fold = new Float64Array(4)
+    let count = 0
+    for (let s = 0; s < poolCount; s++) {
+      if (!(weight[s] > 0)) continue
+      const v = pool[s]
+      const offset = kernelMean(s, fine, null, fold) - kernelMean(s, coarse, coarseOffset)
+      const t = Math.min(1, SMOOTH_RATE * strength * weight[s])
+      const px = pos[3 * s], py = pos[3 * s + 1], pz = pos[3 * s + 2]
+      const nx = nrm[3 * s], ny = nrm[3 * s + 1], nz = nrm[3 * s + 2]
+      let dx = offset * nx, dy = offset * ny, dz = offset * nz
+      const a = this.nbStart[v], b = this.nbStart[v + 1]
+      if (b > a) {
         let mx = 0, my = 0, mz = 0
         for (let k = a; k < b; k++) {
-          const u = this.nbItems[k]
-          mx += this.positions[3 * u]; my += this.positions[3 * u + 1]; mz += this.positions[3 * u + 2]
+          this.worldPosition(this.nbItems[k], ring)
+          mx += ring[0]; my += ring[1]; mz += ring[2]
         }
-        const inv = 1 / (b - a)
-        const t = factor * Math.min(1, strength * this.weights[s])
-        next[3 * s] = px + t * (mx * inv - px)
-        next[3 * s + 1] = py + t * (my * inv - py)
-        next[3 * s + 2] = pz + t * (mz * inv - pz)
+        const q = 1 / (b - a)
+        let rx = mx * q - px, ry = my * q - py, rz = mz * q - pz
+        const along = rx * nx + ry * ny + rz * nz
+        rx -= along * nx; ry -= along * ny; rz -= along * nz
+        dx += SMOOTH_RELAX * rx; dy += SMOOTH_RELAX * ry; dz += SMOOTH_RELAX * rz
       }
-      for (let s = 0; s < count; s++) {
-        const v = this.hits[s]
-        const x = next[3 * s], y = next[3 * s + 1], z = next[3 * s + 2]
-        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue
-        if (x === this.positions[3 * v] && y === this.positions[3 * v + 1] && z === this.positions[3 * v + 2]) continue
-        this.touch(v)
-        this.positions[3 * v] = x
-        this.positions[3 * v + 1] = y
-        this.positions[3 * v + 2] = z
-        const g = this.gridPositions
-        const drift = Math.hypot(x - g[3 * v], y - g[3 * v + 1], z - g[3 * v + 2])
-        if (drift > this.slack) this.slack = drift
-      }
+      // Where the kernel also holds surface facing the other way (a fold,
+      // fin or flap), pull toward the plain 3D average instead, which
+      // collapses the fold and retracts it.
+      const f = foldShare(fold[3])
+      dx += f * (fold[0] - dx); dy += f * (fold[1] - dy); dz += f * (fold[2] - dz)
+      const tx = px + t * dx, ty = py + t * dy, tz = pz + t * dz
+      moved[count] = v
+      target[3 * count] = tx; target[3 * count + 1] = ty; target[3 * count + 2] = tz
+      count++
     }
+    for (let s = 0; s < count; s++) this.moveTo(moved[s], target[3 * s], target[3 * s + 1], target[3 * s + 2], maxMove)
+    if (count > this.hits.length) {
+      this.hits = growInt(this.hits, count)
+      this.weights = growFloat(this.weights, this.hits.length)
+    }
+    this.hits.set(moved.subarray(0, count))
+    return count
+  }
+
+  /**
+   * Bucket the pool entries whose used flags include bit into a world-space
+   * hash grid with cells the size of the kernel, so a kernel query visits
+   * only the 27 cells around a point.
+   */
+  private sampleGrid(pos: Float64Array, cell: number, used: Uint8Array, bit: number): SampleGrid {
+    const chosen: number[] = []
+    for (let s = 0; s < used.length; s++) if (used[s] & bit) chosen.push(s)
+    const samples = Int32Array.from(chosen)
+    let size = 1
+    while (size < samples.length * 2) size <<= 1
+    const mask = size - 1
+    const inv = 1 / cell
+    const keys = new Int32Array(samples.length)
+    const counts = new Int32Array(size)
+    for (let k = 0; k < samples.length; k++) {
+      const s = samples[k]
+      keys[k] = hashCell(Math.floor(pos[3 * s] * inv), Math.floor(pos[3 * s + 1] * inv), Math.floor(pos[3 * s + 2] * inv), mask)
+      counts[keys[k]]++
+    }
+    const start = csrFromCounts(counts)
+    const items = new Int32Array(samples.length)
+    const fill = start.slice(0, size)
+    for (let k = 0; k < samples.length; k++) items[fill[keys[k]]++] = k
+    return { samples, cell, mask, start, items, stamp: new Int32Array(samples.length), tick: 0 }
   }
 
   private markDirty(v: number) {

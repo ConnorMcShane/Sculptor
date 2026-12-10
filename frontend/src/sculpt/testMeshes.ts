@@ -166,3 +166,38 @@ export function sphereWithVertices(n: number): TestMesh {
   const segments = Math.max(8, Math.round(Math.sqrt(n / 2)))
   return uvSphere(1, 2 * segments, segments)
 }
+
+/**
+ * A unit sphere with a seam like a region merge leaves: a narrow ridge
+ * around the equator plus a small step (the upper half sits slightly higher).
+ */
+export function seamSphere(widthSegments = 240, heightSegments = 180): TestMesh {
+  const mesh = uvSphere(1, widthSegments, heightSegments)
+  const p = mesh.positions
+  for (let v = 0; v < p.length / 3; v++) {
+    const x = p[3 * v], y = p[3 * v + 1], z = p[3 * v + 2]
+    const r = Math.hypot(x, y, z)
+    const latitude = Math.PI / 2 - Math.acos(y / r)
+    const ridge = 0.012 * Math.exp(-((latitude / 0.02) ** 2))
+    const step = 0.006 / (1 + Math.exp(-latitude / 0.006))
+    const s = (r + ridge + step) / r
+    p[3 * v] *= s; p[3 * v + 1] *= s; p[3 * v + 2] *= s
+  }
+  return { ...mesh, normals: recomputedNormals(mesh.positions, mesh.index) }
+}
+
+/** A flat 2 x 2 grid in the xy plane with a thin fin standing up along y = 0. */
+export function finPlane(segments = 160, height = 0.2, halfWidth = 0.03): TestMesh {
+  const mesh = fromGeometry(new THREE.PlaneGeometry(2, 2, segments, segments))
+  const p = mesh.positions
+  for (let v = 0; v < p.length / 3; v++) p[3 * v + 2] = height * Math.exp(-((p[3 * v + 1] / halfWidth) ** 2))
+  return { ...mesh, normals: recomputedNormals(mesh.positions, mesh.index) }
+}
+
+function recomputedNormals(positions: Float32Array, index: Uint32Array): Float32Array {
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  geometry.setIndex(new THREE.BufferAttribute(index, 1))
+  geometry.computeVertexNormals()
+  return (geometry.getAttribute('normal') as THREE.BufferAttribute).array as Float32Array
+}
