@@ -94,6 +94,7 @@ IMAGE_META = {"filename": "subject.png", "width": 512, "height": 512, "size_byte
 
 
 def _queue_manager(tmp_path: Path, monkeypatch, popen, available=10**11):
+    monkeypatch.setattr(main, "DATA_ROOT", tmp_path / "data")
     monkeypatch.setattr(main, "JOBS_ROOT", tmp_path / "jobs")
     monkeypatch.setattr(main, "REGISTRY_PATH", tmp_path / "jobs.json")
     monkeypatch.setattr(main, "INFERENCE_PYTHON", Path("/py"))
