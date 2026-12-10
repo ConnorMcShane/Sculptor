@@ -58,7 +58,12 @@ def env(tmp_path: Path, monkeypatch):
                         lambda: type("M", (), {"available": 10**11})())
     manager = main.JobManager()
     monkeypatch.setattr(main, "manager", manager)
-    return SimpleNamespaceLike(manager=manager, calls=calls, client=TestClient(main.app))
+    yield SimpleNamespaceLike(manager=manager, calls=calls, client=TestClient(main.app))
+    # Let background job threads finish before the paths are restored, so nothing
+    # they write can land in the real data folder.
+    _wait_for(lambda: not manager.starting and not manager.processes
+              and not any(job.get("status") == "running" for job in manager.jobs.values()), timeout=30)
+    time.sleep(0.3)
 
 
 class SimpleNamespaceLike:

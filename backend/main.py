@@ -216,9 +216,9 @@ def _candidate_numbers(job: dict[str, Any]) -> list[int]:
     return [n for n in range(1, count + 1) if (directory / f"c{n}.png").is_file()]
 
 
-def _read_registry() -> dict[str, dict[str, Any]]:
+def _read_registry(path: Path) -> dict[str, dict[str, Any]]:
     try:
-        data = json.loads(REGISTRY_PATH.read_text())
+        data = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError):
         return {}
     if not isinstance(data, dict):
@@ -229,11 +229,11 @@ def _read_registry() -> dict[str, dict[str, Any]]:
     return data
 
 
-def _write_registry(jobs: dict[str, dict[str, Any]]) -> None:
-    DATA_ROOT.mkdir(parents=True, exist_ok=True)
-    temp_path = REGISTRY_PATH.with_suffix(".tmp")
+def _write_registry(jobs: dict[str, dict[str, Any]], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_suffix(".tmp")
     temp_path.write_text(json.dumps(jobs, indent=2))
-    os.replace(temp_path, REGISTRY_PATH)
+    os.replace(temp_path, path)
 
 
 def _process_matches(job: dict[str, Any]) -> bool:
@@ -297,7 +297,8 @@ class JobManager:
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         # Jobs marked running whose process has not been registered yet.
         self.starting: set[str] = set()
-        self.jobs = _read_registry()
+        self.registry_path = REGISTRY_PATH
+        self.jobs = _read_registry(self.registry_path)
         # Runner per job kind. Each takes (job_id, input_path) and runs the job to the end.
         self.runners: dict[str, Callable[[str, Path | None], None]] = {
             "shape": self._run, "image": self._run_images,
@@ -305,7 +306,9 @@ class JobManager:
         self.recover()
 
     def save(self) -> None:
-        _write_registry(self.jobs)
+        # The path is fixed when the manager is made, so a background thread that
+        # finishes late can never write into a different registry.
+        _write_registry(self.jobs, self.registry_path)
 
     def recover(self) -> None:
         changed = False

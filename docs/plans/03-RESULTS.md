@@ -199,3 +199,20 @@ located (IoU 0.29) and need more test images.
   in the viewport automatically, if the user hasn't selected something else. The
   photo resolution/faces summary is hidden in image mode.
 - Known gaps: the real-binary run in the next section is still to do.
+
+## Incident: the real job registry was overwritten (needs your decision)
+
+- While running the image tests, the **real** `jobs.json` in the app data folder was
+  overwritten with a single test job. The 46 earlier entries were no longer in the
+  file. The 49 generation folders were not touched, and a backup of the 2-entry file
+  is in the scratchpad (`registry-backup/`).
+- Cause: a background job thread could finish its last save after the test had
+  restored the registry path, so it wrote the test's job into the real file.
+- Fix (committed): each `JobManager` now fixes its registry path when it is made, so
+  a late save cannot go to another file. The image tests also wait for their
+  background threads before teardown. Backend suite: 70 passed. The real registry
+  was checked after the run: no test entries.
+- Recovery (not applied): `scratchpad/registry-backup/recovered-jobs.json` rebuilds
+  47 entries from the folders (39 completed shape jobs, 8 failed, 1 image job set).
+  Original filenames, creation times and durations were **lost** with the old file,
+  so names read "Recovered generation <id>".
