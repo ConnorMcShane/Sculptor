@@ -12,7 +12,7 @@ import zipfile
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 import psutil
@@ -163,12 +163,21 @@ def _job_dir(job_id: str) -> Path:
     return path
 
 
+JOB_KINDS = ("shape",)  # Step 2 adds "image" and Step 6 adds "edit".
+DEFAULT_JOB_KIND = "shape"
+
+
 def _read_registry() -> dict[str, dict[str, Any]]:
     try:
         data = json.loads(REGISTRY_PATH.read_text())
     except (OSError, json.JSONDecodeError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    for job in data.values():
+        if isinstance(job, dict):
+            job.setdefault("kind", DEFAULT_JOB_KIND)
+    return data
 
 
 def _write_registry(jobs: dict[str, dict[str, Any]]) -> None:
@@ -239,6 +248,8 @@ class JobManager:
         # Jobs marked running whose process has not been registered yet.
         self.starting: set[str] = set()
         self.jobs = _read_registry()
+        # Runner per job kind. Each takes (job_id, input_path) and runs the job to the end.
+        self.runners: dict[str, Callable[[str, Path], None]] = {"shape": self._run}
         self.recover()
 
     def save(self) -> None:
@@ -300,6 +311,7 @@ class JobManager:
         (job_dir / "settings.json").write_text(settings.model_dump_json(indent=2))
         job = {
             "id": job_id,
+            "kind": DEFAULT_JOB_KIND,
             "status": "queued",
             "stage": "Queued",
             "created_at": _now(),
@@ -360,10 +372,16 @@ class JobManager:
                         job["stage"] = MEMORY_WAIT_STAGE
                         self.save()
                     return  # The queue loop tries again shortly.
+                runner = self.runners.get(job.get("kind", DEFAULT_JOB_KIND))
+                if runner is None:
+                    job.update(status="failed", stage="Failed", finished_at=_now(), queue_rank=None,
+                               error=f"Unknown job kind: {job.get('kind')}.")
+                    self.save()
+                    continue  # Try the next one.
                 job.update(status="running", stage="Queued", started_at=time.time(), queue_rank=None)
                 self.starting.add(job["id"])
                 self.save()
-            thread = threading.Thread(target=self._run, args=(job["id"], input_path), daemon=True)
+            thread = threading.Thread(target=runner, args=(job["id"], input_path), daemon=True)
             thread.start()
             return
 
@@ -663,6 +681,7 @@ class JobManager:
             queue_position = next((index + 1 for index, item in enumerate(self.queued()) if item["id"] == job_id), None)
         return {
             "id": job_id,
+            "kind": job.get("kind", DEFAULT_JOB_KIND),
             "status": job.get("status"),
             "stage": stage,
             "created_at": job.get("created_at"),

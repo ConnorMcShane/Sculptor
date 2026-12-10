@@ -140,3 +140,13 @@ front view, thinking off), renderer and depth, `unproject`, and the texture bake
 the blur-2 metric (approved). Open risk carried forward: decimation holes (about
 2.6% of pixels at 100k), to be handled by `repair` in Step 4. Hands are weakly
 located (IoU 0.29) and need more test images.
+
+## Step 1: job kinds (refactor, no behaviour change)
+
+- Backend: `python -m pytest tests -q` → **54 passed** (51 before, plus 3 new in
+  `tests/test_job_kinds.py`: an old registry entry loads as `shape`; `public()`
+  reports `kind`; an unknown kind fails with "Unknown job kind: …" and the next
+  job still runs).
+- Frontend: `npx tsc -b` passes; `npx vitest run` → **68 passed, 2 skipped** (same
+  as before); `npm run build` succeeds.
+- Runners are looked up by kind in `JobManager.runners`; only `shape` is registered.

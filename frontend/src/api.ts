@@ -61,8 +61,12 @@ export type GenerationSettings = {
   texture_guidance: number
 }
 
+export type JobKind = 'shape' | 'image' | 'edit'
+
 export type GenerationJob = {
   id: string
+  /** Missing on jobs saved before kinds existed; treat as 'shape'. */
+  kind?: JobKind
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
   stage: string
   created_at: string
