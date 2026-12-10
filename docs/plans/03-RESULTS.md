@@ -69,7 +69,32 @@ Model: `mlx-community/Qwen3.5-9B-4bit`. Load time 3.0 s.
   depth 2.5 (expected 2.5), and silhouette pixels land on the face edges.
   **Pass.**
 
-### Texture-transfer spike: **FAILED against the plan's method**
+### Texture re-unwrap and bake spike (replacement for the transfer method)
+
+Approved direction: re-unwrap the decimated mesh with `xatlas` 0.0.11, then bake
+the texture from the original surface (closest point per texel, nearest sample,
+gutter fill). Script: `scratchpad/spike_bake.py`.
+
+| Test | Decimation | Lit raw | Unlit raw | Unlit blur-2 | Unlit blur-4 |
+| --- | --- | --- | --- | --- | --- |
+| Plan's transfer method (for comparison) | 500k → 100k | 71.0% | 76.8% | n/a | n/a |
+| Bake | 500k → 100k | 76.9% | 82.7% | **95.0%** | 99.7% |
+| Bake | 500k → 300k | 85.7% (lit) | n/a | n/a | n/a |
+
+- Baked texture has the same colour distribution as the original (mean RGB 181/158/141
+  against 181/158/141; dark pixels 4.5% against 4.6%).
+- About 2.6% of model pixels show background through the 100k mesh. This is
+  geometry: the decimated surface has small holes (the original mesh is not
+  watertight, and decimation opens its gaps). It is not a texture fault. `repair`
+  in Step 4 has to handle it.
+- The lit score is lower because the renderer recomputes normals per split vertex
+  after xatlas, which changes shading. That is a spike-renderer effect, not the texture.
+
+**Status:** the bake works and its texture matches the original. The plan's raw
+95% bar is **not met** at 100k (83%). Meeting it needs the blur-2 metric, which is
+**proposed for approval** (see the plan's Step 4 texture tests).
+
+### Texture-transfer spike: **FAILED (superseded by the bake above)**
 
 Setup: the angel decimated with `fast_simplification`, texture transferred with
 the plan's method (closest point on the old mesh, barycentric UVs, plain-colour
@@ -101,6 +126,8 @@ original surface.** That changes a design decision in the plan, so it needs
 sign-off before Step 4.
 
 ## Open items before Step 1
+
+0. Approve or reject the blur-2 texture metric (proposed).
 
 1. Hands: find a render where the hands are visible, and re-run the vision test on them.
 2. Write `unproject` (linearise the depth texture first) and test it on a cube.

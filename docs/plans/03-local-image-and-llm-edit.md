@@ -86,36 +86,36 @@ are allowed. Bind any local server to `127.0.0.1`.
     `model_before_edit.glb` and deletes the stale `model.stl`, as sculpt save
     does today.
   - **Discard** deletes a version.
-- **Textures: best-effort transfer, never dropped.**
+- **Textures: re-unwrap and bake, never dropped.** (Changed after the Step 0
+  spike. The per-face transfer method failed; see `03-RESULTS.md`.)
   - Operations that keep vertex count and order (transform, scale, smooth) keep
     the UVs and texture unchanged.
   - Operations that change topology (boolean, base, mirror, cut, simplify,
-    repair) re-texture the new mesh from the old one in `meshops/texture.py`, in
-    this order:
-    1. **Unweld** the new mesh so every face has its own three UV corners. That
-       stops UV seams smearing across a triangle.
-    2. **Choose one source face per new face.** For each new face, find the
-       closest point on the old mesh to the face's centroid
-       (`trimesh.proximity.closest_point`), and use that point's source face.
-    3. **Copy UVs where the surface is old.** If the distance is at most
-       `tol` (0.5% of the bounding-box diagonal), give each corner of the new
-       face the barycentric UV of that corner projected onto the source face's
-       plane. Clamp the barycentric coordinates to the triangle. Because one
-       source face sets all three corners, the texture stays continuous within
-       a chart.
-    4. **Paint new surface a plain colour.** Faces with distance > `tol`, such
-       as a plinth, a boolean primitive or a cap on a cut, are new surface.
-       Append an 8 px strip to the bottom of the texture image and fill it
-       with a fill colour, then map every corner of those faces to the centre
-       of the strip. The fill colour is the mean texture colour of the old
-       mesh's lowest 5% (a base that matches the model's feet). A tool
-       parameter `colour` can override it, and the UI allows that too.
-    5. **Mirror** works naturally: the mirrored half samples the source half,
-       so the texture is mirrored too.
-  - The version JSON records `texture: "kept" | "transferred"` and
-    `untextured_area_pct`, the share of area painted the fill colour. The UI
-    shows "texture transferred, N% plain colour".
+    repair) re-texture the new mesh in `meshops/texture.py`:
+    1. **Re-unwrap** the new mesh with `xatlas` (`xatlas.parametrize`, pinned in
+       `requirements-llm.txt`). This gives a clean atlas with its own UVs.
+    2. **Bake** a new texture of the same size as the source (1024). Rasterise
+       the atlas on the GPU (a moderngl pass that writes each texel's 3D
+       position and a coverage flag). For each covered texel, find the closest
+       point on the **original** mesh (`trimesh.proximity.closest_point`), take
+       its barycentric UV on that source triangle, and sample the original
+       texture (nearest).
+    3. **New surface gets a plain colour.** A texel whose closest original point
+       is further than `tol` (0.5% of the bounding-box diagonal), such as a
+       plinth, a boolean or a cap on a cut, takes the fill colour. The fill
+       colour is the median of the original texture at the model's lowest 5% of
+       vertices, so a base matches the feet. A tool parameter `colour` can
+       override it.
+    4. **Gutter.** Uncovered texels take the colour of the nearest covered texel
+       (`scipy.ndimage.distance_transform_edt`), so seams don't show black.
+  - The version JSON records `texture: "kept" | "baked"` and
+    `untextured_area_pct`, the share of covered texels that took the fill
+    colour. The UI shows "texture re-baked, N% plain colour".
   - If the source GLB has no texture, skip all of this.
+  - **Known limit.** Decimated meshes can have small holes where the original
+    had boundaries. At 100k faces on the angel, about 2.6% of the model's
+    projected pixels show background through. Step 4's `repair` runs after
+    `simplify` to close them, and the 2.6% figure is reported.
 - **Regions.** There are three ways to say where an edit applies:
   1. `"region": "pick"`, the point and brush radius the user last clicked in the
      viewer (optional; sent from the edit box).
@@ -197,10 +197,9 @@ folder, not the repo.
    bounding box of the head as [x1,y1,x2,y2] in 0–1000 coordinates." Repeat for
    "the left hand" and "the wings". Draw the returned boxes on the renders and
    look at them.
-9. **Texture-transfer spike.** Take a copy of the angel GLB and apply
-   `trimesh.Trimesh.simplify_quadric_decimation` to 100k faces. Transfer the
-   texture with the method in Design decisions, then render before and after
-   side by side.
+9. **Texture-bake spike.** Decimate a copy of the angel to 100k faces, re-unwrap
+   with `xatlas`, bake the texture from the original, and render before and
+   after side by side.
 
 **Verify** (paste all of these into 03-RESULTS.md):
 - Steps 3 and 4 each produce a 1024×1024 PNG. Record wall time and
@@ -226,7 +225,9 @@ folder, not the repo.
     pick fallback, and `locate` is not built.
 - Step 9: the side-by-side shows no visible smearing or seams on the face and
   wings. Paste the render path and one line of judgement. Record the
-  `untextured_area_pct`, which should be under 1% for a pure simplify.
+  `untextured_area_pct`, which should be under 1% for a pure simplify. Score
+  the match with the **blur-2 metric** (see the Step 4 texture tests), and also
+  report the raw metric beside it.
 
 No commit for this step, except `03-RESULTS.md` and the two requirements files.
 
@@ -329,9 +330,9 @@ No commit for this step, except `03-RESULTS.md` and the two requirements files.
 Create `backend/meshops/` as a pure Python package, with no FastAPI imports.
 - Every operation:
   - has the signature `op(mesh: trimesh.Trimesh, **params) -> OpResult(mesh,
-    summary: str, texture: "kept" | "transferred" | "none",
+    summary: str, texture: "kept" | "baked" | "none",
     untextured_area_pct: float)`;
-  - runs `texture.transfer(old, new)` itself if it changes topology, so callers
+  - runs `texture.rebake(old, new)` itself if it changes topology, so callers
     never handle textures;
   - validates its parameters with clear errors;
   - is deterministic.
@@ -359,8 +360,10 @@ Create `backend/meshops/` as a pure Python package, with no FastAPI imports.
   weights in [0, 1].
 - `io.py` loads and saves GLB, including the material and texture, and has a
   scale helper between metres and mm.
-- `texture.py`: `transfer(old, new, fill=None) -> (new_with_uv_and_image,
-  untextured_area_pct)`, exactly as in Design decisions.
+- `texture.py`: `rebake(old, new, fill=None) -> (new_with_uv_and_image,
+  untextured_area_pct)`: xatlas re-unwrap, then bake from the original, exactly
+  as in Design decisions. Pin `xatlas==0.0.11` in `requirements-llm.txt` and
+  add it to the app venv requirements as well.
 - `render.py`: `render(mesh, views, size, pick=None) -> list[View(rgb, depth,
   face_id, camera)]`, `contact_sheet(views) -> PIL.Image`, and
   `unproject(view, x, y) -> point | None`. It uses `moderngl`, so add `moderngl`
@@ -385,17 +388,24 @@ for example:
 - **Texture tests.** Build the fixture in code: a UV sphere with a generated
   checker texture, 8 squares around and 4 down, each square a different colour.
   - `set_size_mm` → `texture == "kept"`, with UVs byte-identical.
-  - `simplify(2000)` → `"transferred"` and `untextured_area_pct < 1`. Render
-    front views before and after; ≥ 95% of non-background pixels match within
-    a colour distance of 30 (in 0–255 RGB), allowing for edges.
-  - `add_base(round, 4, 2, colour="#808080")` → `"transferred"`. Every face below
+  - `simplify(2000)` → `"baked"` and `untextured_area_pct < 1`. Render front
+    views before and after, unlit (constant normal), and score them two ways:
+    - **Blur-2 metric (the bar):** Gaussian blur radius 2 px on both renders,
+      then ≥ 95% of the non-background pixels within colour distance 30.
+    - **Raw metric (reported, not a bar):** the same without blur. The Step 0
+      spike gave 83% at 100k faces, because fine speckle moves when the
+      geometry changes.
+    The blur metric is a change from the original 95%-raw bar. It is
+    **proposed, not yet approved**: Step 4 must not use it until the user
+    signs it off (see `03-RESULTS.md`).
+  - `add_base(round, 4, 2, colour="#808080")` → `"baked"`. Every face below
     the original min z has UVs inside the fill strip, which samples as
     `#808080`. The sphere's faces still match the checker by the same pixel
     test (front view, with the base cropped out).
   - `mirror(x, positive)` → the left half shows the right half's colours,
     mirrored, by the pixel test on a front render.
   - A seam test: a face that straddles the checker's UV seam (u=0/1) after
-    transfer doesn't sample a colour more than 1 square away. Check every
+    rebake doesn't sample a colour more than 1 square away. Check every
     output face's three corner colours.
 - **Render tests.** Render a unit cube from the front:
   - the depth buffer is non-empty only inside the expected projected square,
@@ -519,7 +529,7 @@ load):
   - the model's note;
   - the tool calls, in a collapsible list;
   - the before and after size;
-  - a texture badge, e.g. "texture transferred, 6% plain colour", shown when
+  - a texture badge, e.g. "texture re-baked, 6% plain colour", shown when
     the texture is not `kept`;
   - the self-check verdict, a ✓ or ✗ with the model's reason;
   - a **What the AI saw** expander showing the contact sheet and any `locate`
@@ -571,7 +581,7 @@ job first, so the real job is untouched.
 | --- | --- | --- |
 | 1 | Make it 80 mm tall. | z-extent 80 ± 0.5 mm; texture `kept` |
 | 2 | Make it 120 mm tall without changing proportions. | z = 120 ± 0.5 mm; x/z ratio within 1% of the original |
-| 3 | Add a round base 4 mm thick. | z-extent +4 ± 0.3 mm; watertight; texture `transferred`; texture body match above the base |
+| 3 | Add a round base 4 mm thick. | z-extent +4 ± 0.3 mm; watertight; texture `baked`; texture body match above the base |
 | 4 | Make the bottom flat so it stands up. Cut off as little as possible. | bottom-slice area grows; z-extent shrinks by ≤ 5 mm; texture body match |
 | 5 | Make it symmetric left to right. | x symmetry score ≥ 0.98; `untextured_area_pct` < 5 |
 | 6 | Smooth the area I picked. (Pick on the head.) | `smooth_region` called with region `"pick"`; vertices outside a 2× radius are unchanged |
@@ -604,7 +614,7 @@ job first, so the real job is untouched.
   texture smearing.
 - Update README.md: new Features bullets, plus sections on **Making images** and
   **Editing with AI**. Cover the setup action, memory notes (one model at a
-  time), what the tools can and cannot do, best-effort texture transfer (new
+  time), what the tools can and cannot do, re-baked textures (new
   surfaces are plain colour), how the model looks at renders and checks its
   work, and versions. Add Limitations lines:
   - a 9B model's eyesight is approximate, so click the part you mean when it

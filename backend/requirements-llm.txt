@@ -4,3 +4,6 @@ moderngl==5.13.0
 trimesh==5.2.4
 manifold3d==4.0.0
 pillow==13.0.0
+xatlas==0.0.11
+fast-simplification==0.2.0
+rtree==1.4.1
