@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 import numpy as np
 import psutil
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -37,6 +37,7 @@ INFERENCE_PYTHON = Path(os.environ.get(
     "PIXAL3D_PYTHON", PROJECT_ROOT / ".inference-venv" / "bin" / "python",
 )).expanduser()
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_MODEL_BYTES = 512 * 1024 * 1024
 MIN_GENERATION_DISK_BYTES = 2_000_000_000
 MIN_AVAILABLE_MEMORY_BYTES = 5_000_000_000
 ALLOWED_FORMATS = {"PNG", "JPEG", "WEBP"}
@@ -671,6 +672,42 @@ def resume_job(job_id: str) -> dict[str, Any]:
 def refine_region(job_id: str, request: DetailRequest) -> dict[str, Any]:
     _job_dir(job_id)
     return manager.refine(job_id, request)
+
+
+@app.post("/api/jobs/{job_id}/model")
+async def save_model(job_id: str, request: Request) -> dict[str, Any]:
+    """Replace the job's model with an edited GLB (from sculpt mode).
+
+    The first save keeps the previous model as model_before_sculpt.glb.
+    """
+    directory = _job_dir(job_id)
+    job = manager.jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "Generation not found.")
+    if job.get("status") == "running":
+        raise HTTPException(409, "Wait for the running job to finish before saving.")
+    model_path = directory / "model.glb"
+    if not model_path.is_file():
+        raise HTTPException(409, "This generation has no model to replace.")
+    length = int(request.headers.get("content-length") or 0)
+    if length > MAX_MODEL_BYTES:
+        raise HTTPException(413, "The model is larger than 512 MB.")
+    content = await request.body()
+    if len(content) > MAX_MODEL_BYTES:
+        raise HTTPException(413, "The model is larger than 512 MB.")
+    # A binary glTF starts with the magic "glTF", version 2 and the total length.
+    if len(content) < 12 or content[:4] != b"glTF" or int.from_bytes(content[4:8], "little") != 2 \
+            or int.from_bytes(content[8:12], "little") != len(content):
+        raise HTTPException(422, "The upload is not a valid binary glTF (GLB) file.")
+    backup = directory / "model_before_sculpt.glb"
+    if not backup.exists():
+        shutil.copy2(model_path, backup)
+    temp = directory / "model.glb.tmp"
+    temp.write_bytes(content)
+    os.replace(temp, model_path)
+    # An STL converted from the old model is now stale.
+    (directory / "model.stl").unlink(missing_ok=True)
+    return manager.public(job)
 
 
 @app.get("/api/jobs/{job_id}/download")

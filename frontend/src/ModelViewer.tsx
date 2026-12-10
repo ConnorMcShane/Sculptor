@@ -3,6 +3,9 @@ import { Bounds, Center, Html, OrbitControls, useGLTF } from '@react-three/drei'
 import { Canvas, useThree } from '@react-three/fiber'
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
 import * as THREE from 'three'
+import type { SculptSettings } from './sculpt/brushes'
+import { SculptController } from './sculpt/SculptController'
+import type { SculptSession } from './sculpt/session'
 
 export type CameraView = 'front' | 'side' | 'rear'
 export type StudioLight = 'balanced' | 'warm' | 'cool'
@@ -12,9 +15,20 @@ export type ModelStats = {
   dimensions: [number, number, number]
 }
 
+export type SculptBinding = {
+  session: SculptSession
+  /** Pointer sculpting is on (the session stays attached when it is off, keeping edits). */
+  enabled: boolean
+  settings: SculptSettings
+  onResizeSteps: (steps: number) => void
+}
+
 type ModelViewerProps = {
   url: string
   wireframe: boolean
+  /** Show the baked colour texture; off shows plain material colour. */
+  showTexture?: boolean
+  sculpt?: SculptBinding | null
   background: string
   light: StudioLight
   view: CameraView
@@ -27,9 +41,18 @@ const lightColors: Record<StudioLight, string> = {
   cool: '#b7d5e0',
 }
 
+function eachMaterial(object: THREE.Object3D, apply: (material: THREE.Material) => void) {
+  object.traverse((node) => {
+    if (!(node instanceof THREE.Mesh)) return
+    for (const material of Array.isArray(node.material) ? node.material : [node.material]) apply(material)
+  })
+}
+
 function LoadedModel({
   url,
   wireframe,
+  showTexture = true,
+  sculpt = null,
   light,
   view,
   onStats,
@@ -37,21 +60,41 @@ function LoadedModel({
   const { scene } = useGLTF(url)
   const controls = useRef<OrbitControlsImpl | null>(null)
   const camera = useThree((state) => state.camera)
+  // One copy per loaded file. Geometry is copied too: sculpting edits it in
+  // place, and the loader's cached original must stay untouched.
   const object = useMemo(() => {
     const copy = scene.clone(true)
     copy.traverse((node) => {
       if (!(node instanceof THREE.Mesh)) return
-      const cloneMaterial = (material: THREE.Material) => {
-        const next = material.clone()
-        if ('wireframe' in next) next.wireframe = wireframe
-        return next
-      }
+      node.geometry = node.geometry.clone()
       node.material = Array.isArray(node.material)
-        ? node.material.map(cloneMaterial)
-        : cloneMaterial(node.material)
+        ? node.material.map((material: THREE.Material) => material.clone())
+        : node.material.clone()
     })
     return copy
-  }, [scene, wireframe])
+  }, [scene])
+  useEffect(() => {
+    eachMaterial(object, (material) => {
+      if ('wireframe' in material) material.wireframe = wireframe
+    })
+  }, [object, wireframe])
+  useEffect(() => {
+    eachMaterial(object, (material) => {
+      if (!('map' in material)) return
+      const textured = material as THREE.MeshStandardMaterial
+      if (textured.map) textured.userData.sculptorMap = textured.map
+      const stored = textured.userData.sculptorMap as THREE.Texture | undefined
+      textured.map = showTexture ? stored ?? null : null
+      textured.needsUpdate = true
+    })
+  }, [object, showTexture])
+  const session = sculpt?.session
+  const sculptEnabled = Boolean(sculpt?.enabled)
+  useEffect(() => {
+    // Attach on first use; the session keeps its meshes until the model changes.
+    if (session && sculptEnabled) session.attach(object, sculpt?.settings.centre ?? 'bounds')
+  }, [session, sculptEnabled, object, sculpt?.settings.centre])
+  useEffect(() => () => session?.detach(), [session, object])
   const stats = useMemo(() => {
     object.updateMatrixWorld(true)
     const box = new THREE.Box3().setFromObject(object)
@@ -98,6 +141,9 @@ function LoadedModel({
         </Center>
       </Bounds>
       <OrbitControls ref={controls} makeDefault enableDamping enablePan minDistance={1.2} maxDistance={9} />
+      {sculpt?.enabled && (
+        <SculptController session={sculpt.session} settings={sculpt.settings} onResizeSteps={sculpt.onResizeSteps} />
+      )}
     </>
   )
 }

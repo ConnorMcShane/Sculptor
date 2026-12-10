@@ -465,3 +465,23 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 .theme-toggle { color: var(--text-muted); }
 .theme-toggle:hover { color: var(--text-strong); }
+
+/* Sculpt mode */
+.sculpt-toggle { border-color: var(--line-strong); color: var(--text-muted); background: transparent; position: relative; }
+.sculpt-toggle.active { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.unsaved-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--copper); }
+.sculpt-toolbar { position: absolute; z-index: 5; top: 10px; left: 10px; width: 236px; display: grid; gap: 9px; padding: 10px; border: 1px solid var(--line-strong); border-radius: 5px; background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(6px); box-shadow: 0 8px 24px rgba(0,0,0,.18); }
+.sculpt-title { color: var(--text-dim); font: 8px var(--mono); letter-spacing: .08em; }
+.sculpt-brushes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+.sculpt-brush { position: relative; display: grid; justify-items: center; gap: 3px; padding: 7px 2px 5px; border: 1px solid var(--line); border-radius: 4px; color: var(--text-muted); background: transparent; font-size: 9px; cursor: pointer; }
+.sculpt-brush:hover { border-color: var(--line-strong); color: var(--text-strong); }
+.sculpt-brush.active { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.sculpt-brush kbd { position: absolute; top: 2px; right: 3px; color: var(--text-dim); font: 8px var(--mono); }
+.sculpt-slider { display: grid; grid-template-columns: 58px 1fr 38px; align-items: center; gap: 6px; color: var(--text-muted); font-size: 10px; }
+.sculpt-slider input { width: 100%; accent-color: var(--accent); }
+.sculpt-slider output { color: var(--text-strong); font: 10px var(--mono); text-align: right; }
+.sculpt-selects { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.sculpt-selects label { display: grid; gap: 3px; color: var(--text-muted); font-size: 10px; }
+.sculpt-selects .compact-select { width: 100%; }
+.sculpt-actions { display: flex; align-items: center; gap: 4px; }
+.sculpt-actions .button { margin-left: auto; }

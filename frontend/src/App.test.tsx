@@ -4,7 +4,14 @@ import App from './App'
 import type { GenerationJob, SetupStatus } from './api'
 
 vi.mock('./ModelViewer', () => ({
-  ModelViewer: ({ url }: { url: string }) => <div data-testid="viewer" data-url={url} />,
+  ModelViewer: ({ url, showTexture, sculpt }: { url: string; showTexture?: boolean; sculpt?: { enabled: boolean } | null }) => (
+    <div
+      data-testid="viewer"
+      data-url={url}
+      data-texture={String(showTexture)}
+      data-sculpt={String(Boolean(sculpt?.enabled))}
+    />
+  ),
 }))
 
 const incompleteSetup: SetupStatus = {
@@ -169,6 +176,52 @@ describe('Sculptor', () => {
       await waitFor(() =>
         expect(screen.getByTestId('viewer').dataset.url).toBe(`/api/jobs/${job.id}/download?v=222`))
       vi.useRealTimers()
+    })
+  })
+
+  describe('viewer tools', () => {
+    const job = {
+      id: '22222222-2222-2222-2222-222222222222', status: 'completed', stage: 'Complete',
+      created_at: '2026-12-01T00:00:00Z', duration_seconds: 900, original_name: 'angel.png',
+      image: { width: 1000, height: 500, size_bytes: 1000, format: 'PNG' },
+      settings: {}, error: null, logs: [], memory_bytes: null, has_model: true, can_resume: false,
+      model_version: 1, has_previous_model: false, detail: null,
+    }
+
+    function mockOneJob() {
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        const body = url.endsWith('/api/status') ? readySetup
+          : url.endsWith('/api/jobs') ? [job]
+            : { status: 'idle', logs: [] }
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }))
+    }
+
+    it('toggles the texture off and on', async () => {
+      mockOneJob()
+      render(<App />)
+      const viewer = await screen.findByTestId('viewer')
+      expect(viewer.dataset.texture).toBe('true')
+      fireEvent.click(screen.getByRole('button', { name: 'Hide texture' }))
+      expect(screen.getByTestId('viewer').dataset.texture).toBe('false')
+      fireEvent.click(screen.getByRole('button', { name: 'Show texture' }))
+      expect(screen.getByTestId('viewer').dataset.texture).toBe('true')
+    })
+
+    it('enters sculpt mode with the toolbar and shortcuts, and leaves it again', async () => {
+      mockOneJob()
+      render(<App />)
+      await screen.findByTestId('viewer')
+      expect(screen.queryByRole('toolbar', { name: 'Sculpt tools' })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: /Sculpt/ }))
+      expect(screen.getByRole('toolbar', { name: 'Sculpt tools' })).toBeInTheDocument()
+      expect(screen.getByTestId('viewer').dataset.sculpt).toBe('true')
+      fireEvent.keyDown(window, { key: '4' })
+      expect(screen.getByRole('radio', { name: /Thin/ })).toHaveAttribute('aria-checked', 'true')
+      fireEvent.click(screen.getByRole('button', { name: /Sculpt/ }))
+      expect(screen.queryByRole('toolbar', { name: 'Sculpt tools' })).not.toBeInTheDocument()
+      expect(screen.getByTestId('viewer').dataset.sculpt).toBe('false')
     })
   })
 })

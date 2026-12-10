@@ -87,6 +87,28 @@ The upstream dual-grid extractor produces a surface that often has open boundari
 
 The result is a closed solid suitable for slicing. Set the watertight grid to *Off* to skip this step.
 
+## Sculpting
+
+Press **Sculpt** in the viewer toolbar to touch up a model by painting on it. Drag on the model to sculpt; drag off it to orbit as usual.
+
+| Brush | Key | What it does |
+| --- | --- | --- |
+| Expand | 1 | Pushes the surface away from the centre of the mesh. |
+| Contract | 2 | Pulls the surface towards the centre of the mesh. |
+| Thicken | 3 | Moves the surface outwards along its normals. |
+| Thin | 4 | Moves the surface inwards along its normals. |
+| Smooth | 5 | Evens out bumps (Taubin smoothing, so the shape does not shrink). Hold **S** to smooth with any brush. |
+| Normalize | 6 | Moves the surface towards the mean distance from the centre under the brush. |
+
+- **Brush size:** `[` and `]`, or Shift + scroll. Plain scroll still zooms.
+- **Strength:** `-` and `+`.
+- **Falloff:** Smooth, Linear or Sharp.
+- **Centre:** the centre of the model's bounding box, or the object origin.
+- **Undo** (Ctrl/Cmd + Z) and **redo** (Ctrl/Cmd + Shift + Z) work one stroke at a time. **Reset** restores the mesh as it was when you started.
+- **Save** writes the sculpted model back to the generation, so STL export uses it. The previous model is kept as `model_before_sculpt.glb`.
+
+Sculpting moves vertices but never adds or removes them, and UV seams stay closed, so the texture is kept. The image button next to Sculpt hides the texture to show the bare shape.
+
 ## Refining a region
 
 A face in a full-body photo covers only a small part of the image, so it gets few of the model's pixels and comes out soft. *Refine a region*, on the source image card of a completed generation, rebuilds a box you draw (usually the face) on its own and blends it into the model.

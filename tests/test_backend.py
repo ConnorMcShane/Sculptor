@@ -444,3 +444,55 @@ def test_stage_names_the_refinement_phase(tmp_path: Path, monkeypatch) -> None:
     assert manager.public(job)["stage"] == "Refining region"
     (job_dir / "generation.log").write_text("Saved: x\n")
     assert manager.public(job)["stage"] == "Refining region"
+
+
+def _glb(payload: bytes = b"") -> bytes:
+    body = b"JSON" + payload
+    total = 12 + len(body)
+    return b"glTF" + (2).to_bytes(4, "little") + total.to_bytes(4, "little") + body
+
+
+def test_save_model_replaces_glb_and_keeps_a_backup(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    manager, job_dir = _detail_manager(tmp_path, monkeypatch, _RecordingPopen([]))
+    monkeypatch.setattr(main, "manager", manager)
+    monkeypatch.setattr(main, "_job_dir", lambda job_id: job_dir)
+    (job_dir / "model.stl").write_bytes(b"old stl")
+    client = TestClient(main.app)
+
+    first = _glb(b"first")
+    response = client.post(f"/api/jobs/{DETAIL_JOB}/model", content=first,
+                           headers={"Content-Type": "model/gltf-binary"})
+    assert response.status_code == 200, response.text
+    assert (job_dir / "model.glb").read_bytes() == first
+    assert (job_dir / "model_before_sculpt.glb").read_bytes() == b"glTF-original"
+    assert not (job_dir / "model.stl").exists()
+
+    # A second save keeps the first backup (the pre-sculpt model).
+    client.post(f"/api/jobs/{DETAIL_JOB}/model", content=_glb(b"second"))
+    assert (job_dir / "model_before_sculpt.glb").read_bytes() == b"glTF-original"
+    assert (job_dir / "model.glb").read_bytes() == _glb(b"second")
+
+
+@pytest.mark.parametrize("body", [b"not a glb", b"glTF" + b"\x01\x00\x00\x00" + b"\x0c\x00\x00\x00",
+                                  _glb(b"x")[:-1]])
+def test_save_model_rejects_invalid_glb(tmp_path: Path, monkeypatch, body: bytes) -> None:
+    from fastapi.testclient import TestClient
+
+    manager, job_dir = _detail_manager(tmp_path, monkeypatch, _RecordingPopen([]))
+    monkeypatch.setattr(main, "manager", manager)
+    monkeypatch.setattr(main, "_job_dir", lambda job_id: job_dir)
+    response = TestClient(main.app).post(f"/api/jobs/{DETAIL_JOB}/model", content=body)
+    assert response.status_code == 422
+    assert (job_dir / "model.glb").read_bytes() == b"glTF-original"
+
+
+def test_save_model_refuses_while_running(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    manager, job_dir = _detail_manager(tmp_path, monkeypatch, _RecordingPopen([]), status="running")
+    monkeypatch.setattr(main, "manager", manager)
+    monkeypatch.setattr(main, "_job_dir", lambda job_id: job_dir)
+    response = TestClient(main.app).post(f"/api/jobs/{DETAIL_JOB}/model", content=_glb())
+    assert response.status_code == 409

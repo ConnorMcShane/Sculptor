@@ -138,6 +138,12 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ box, resolution }),
     }),
+  saveModel: (id: string, glb: ArrayBuffer) =>
+    request<GenerationJob>(`/jobs/${id}/model`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'model/gltf-binary' },
+      body: glb,
+    }),
   remove: (id: string) => request<{ deleted: boolean }>(`/jobs/${id}`, { method: 'DELETE' }),
   convertStl: (id: string) => request<{ download_url: string; diagnostics: MeshDiagnostics }>(
     `/jobs/${id}/stl`, { method: 'POST' },
