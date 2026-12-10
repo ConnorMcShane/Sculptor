@@ -50,7 +50,10 @@ Model: `mlx-community/Qwen3.5-9B-4bit`. Load time 3.0 s.
 
 - Standalone context created on Apple M2 (`GL_RENDERER` = Apple M2).
 - Lambert-shaded front and right views at 768² in 0.08 s for both.
-- Depth buffer read-back and `unproject` are **not yet tested**.
+- Depth read-back works with a depth *texture* (a depth renderbuffer cannot be
+  read). On a 256² test render of the angel, 10,627 of 65,536 pixels hit the
+  model, with depth values 0.973 to 0.977. Values are non-linear and must be
+  linearised before `unproject`. `unproject` itself is **not yet written**.
 
 ### Texture-transfer spike
 
@@ -59,5 +62,5 @@ Model: `mlx-community/Qwen3.5-9B-4bit`. Load time 3.0 s.
 ## Open items before Step 1
 
 1. Hands: find a render where the hands are visible, and re-run the vision test on them.
-2. Depth read-back and `unproject` in the renderer.
+2. Write `unproject` (linearise the depth texture first) and test it on a cube.
 3. Texture transfer spike (decimate and transfer, then compare renders).
