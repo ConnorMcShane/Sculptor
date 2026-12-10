@@ -183,6 +183,7 @@ def test_restart_requeues_a_job_that_never_launched(tmp_path: Path, monkeypatch)
     registry.write_text(_json.dumps({"lost": {
         "id": "lost", "status": "running", "stage": "Queued", "pid": None, "created_at": "x",
     }}))
+    monkeypatch.setattr(main, "DATA_ROOT", tmp_path)
     monkeypatch.setattr(main, "JOBS_ROOT", tmp_path / "jobs")
     monkeypatch.setattr(main, "REGISTRY_PATH", registry)
 
