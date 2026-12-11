@@ -316,3 +316,78 @@ geometry work above, which I have not done.
 - **Handled well:** stopping the full run to look at the self-check, not changing the prompt
   mid-run, keeping cycle tables, flagging the uncalibrated check, and naming the `locate` depth
   issue instead of hiding it.
+
+## Completion (Opus, 2026-12-11)
+
+### Iterations after the review
+
+| cycle | change | rows run | result |
+| --- | --- | --- | --- |
+| 1 | smoothing on merged positions (review fix); grounding views cropped to the model at 1024 px; `locate` gets the user's words | 6, 10, 11, 12, 15 | 6 and 15 pass; 10, 11, 12 fail |
+| — | **labels checked against the mesh** (below) | — | — |
+| 2 | every model pixel in a box measures the part (not a 7 × 7 grid); no extra pad | 10, 11, 12, 15 | 12 passes; 10 and 11 still move geometry outside the part; 15 fails on the wrong hem label (undone) |
+| 3 | a located part is edited inside its box only (fade inward where other geometry lies beyond a face); wingspan check measures x | replayed offline on cycle 2's saved boxes | 10 and 11 pass |
+| — | full run on `17273f6`: row 8 rotated about z ("face the other way" read as front-back, from the axis line added for row 5). Stopped at row 8 | 1–8 | 8 fails |
+| 4 | prompt: turning to face another way is a rotation about y | 5, 8 | both pass |
+
+### Label corrections
+
+Labels were written by eye from the contact sheet before the first run. Three were checked against
+the mesh itself, never against a locate result, and corrected. The measurements are recorded in
+`scripts/eval_regions.json`.
+- **Wings z [0.25, 0.75] → [0.6, 0.9]:** the front camera looks from −z, so the back is +z; wing
+  vertices span z 0.647–0.854.
+- **Wings y min 0.4 → 0.25:** wing vertices reach y 0.233 (1st percentile); the render gives 0.27.
+- **Hands y [0.5, 0.65] → [0.45, 0.67]:** the skin-coloured vertices at the chest front span
+  y 0.454–0.666.
+- Head and hem were checked the same way and kept. A brief hem change, measured over the wrong
+  band, was undone.
+
+Check changes:
+- "still watertight" is added for rows 6, 10, 11, 12 and 15. This is stricter.
+- Row 11's spread is now the x extent, the wingspan. It had used the largest extent on any axis,
+  which became the body's height once the label covered the wings' full height.
+
+### Final full run: commit `11f301c`, all 15 rows, one code version
+
+| row | result | secs | key checks |
+| --- | --- | --- | --- |
+| 1 | PASS | 165 | 80.00 mm, texture kept |
+| 2 | PASS | 165 | 120.00 mm, x/z ratio unchanged |
+| 3 | PASS | 165 | +4.00 mm, watertight, patched, body match 100% |
+| 4 | PASS | 165 | bottom 563 → 595 mm², −0.10 mm, body match 100% |
+| 5 | PASS | 175 | symmetry x 1.00, untextured 0% |
+| 6 | PASS | 210 | pick region, nothing outside 2× radius moved, watertight |
+| 7 | PASS | 135 | 96,944 faces, watertight, body match 99.2% |
+| 8 | PASS | 175 | rotate 180° about y, bounds unchanged |
+| 9 | PASS | 211 | 53.00 mm, watertight |
+| 10 | PASS | 271 | head located (0.52, 0.87, 0.54); nothing outside the head moved; watertight |
+| 11 | PASS | 225 | wings located (0.50, 0.58, 0.78); wingspan 0.487 → 0.457 m; nothing else moved; watertight |
+| 12 | PASS | 271 | hands located (0.62, 0.65, 0.53); watertight |
+| 13 | PASS | 80 | no change, explained |
+| 14 | PASS | 80 | no change, model intact |
+| 15 | PASS | 266 | hem located (0.50, 0.06, 0.50); watertight |
+
+**Tallies:** tools 11/11, vision 4/4, false YES 0, false NO 4 (rows 6, 10, 12, 15).
+
+**Timing and memory:** median generate call 33.4 s over 58 calls; loop calls 37.0 s. That misses
+the 30 s target. Peak RSS 3.8–5.8 GB.
+
+**Not met, or open:**
+- **Generate time.** It is 33 s against the 30 s target. The prompt (tool list and system turn)
+  is re-encoded every turn. Prompt caching in mlx-vlm is the likely fix; it was not tried.
+- **Self-check.** It now gives no false YES, but it says NO to every smoothing edit, because a
+  subtle smoothing is hard to see at contact-sheet size. A NO only triggers one correction
+  turn: on these rows the model replied with a note and changed nothing more. So the cost is
+  time (about 40 s), not a wrong result.
+- **One model only.** The eval runs on the angel. The labels and the `locate` fixes have not been
+  tried on a second model.
+- **D4** (the recovered job registry) is still open. The studio data is kept until development
+  ends, as asked.
+
+**Renders, final run:** row 10's face is no longer smudged, and the smoothing is subtle with
+features intact. Row 11's wings are visibly narrower with the body unchanged. Rows 3, 4, 5 and 7
+match the earlier notes.
+
+**Setup:** `scripts/setup_edit_model.sh` runs cleanly on this machine; the venv and model were
+already in place. `tests/test_llm_env.py`, both tests including the real chat template, passes.

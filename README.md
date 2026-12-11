@@ -160,9 +160,10 @@ of mesh operations; it cannot paint or delete the model.
   Versions stay until you discard them.
 - Edits run in `.llm-venv`, one at a time, and are stopped after 20 minutes (`SCULPTOR_EDIT_TIMEOUT_S`).
   An edit cannot be resumed; a failed one is shown with its error.
-- Requests that name a part ("the head") need the model to find it in the rendered views first. Those
-  finds are unreliable at present (see `docs/plans/04-RESULTS.md`), so a named-part edit can smooth the
-  wrong area. Check the before and after views before you accept.
+- Requests that name a part ("smooth the head", "make the wings smaller") first find it in rendered
+  views, then change only what is inside the part's box. This works on the test model (all 15 eval
+  requests pass, see `docs/plans/04-RESULTS.md`) but has been tested on one model only, so check the
+  before and after views before you accept. Picking a point on the model is the more precise option.
 - Shape edits keep the texture where it survives: a base or a cut adds plain colour on the new faces,
   and the version says what share of the surface that is.
 - "Watertight" means the mesh is a closed solid: no open edges, and manifold3d accepts it. Places where
