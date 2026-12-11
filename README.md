@@ -16,6 +16,7 @@ Sculptor is a local studio for image-to-3D generation on Apple Silicon. Drop in 
 - **Interactive 3D viewer** with camera views, lighting presets, a texture toggle, and zoom-to-cursor for close inspection.
 - **Sculpting.** Touch up a model with Blender-style brushes, then save it back. See [Sculpting](#sculpting).
 - **Region refinement.** Rebuild a small area, such as a face, at higher detail and blend it in. See [Refining a region](#refining-a-region).
+- **AI edits, on-device.** Describe a change in plain words ("make it 80 mm tall", "add a round base", "make the wings smaller") and a local language model applies it as a new version you can compare, accept or discard. See [AI edits (local)](#ai-edits-local).
 - **History.** Every generation keeps its source image, settings, logs and checkpoints. Reopen any past run, reuse its source as a new input, or download it.
 - **Exports.** GLB (textured), a full local archive, and STL with local `trimesh` diagnostics (manifold, watertight and volume checks).
 - **Light and dark themes.** Follows your system setting by default and can be switched from the top bar.
@@ -30,7 +31,7 @@ Another example, a 1024-resolution generation with the 768 watertight grid and 6
 
 - Apple Silicon Mac running macOS 14 or newer
 - Memory: 1024 resolution (the default) peaks at roughly 13 to 17 GB, so 16 GB works but 32 GB is more comfortable. 512 resolution is lighter and suits smaller machines.
-- About 27 GB of free disk space for Pixal3D and DINOv3 model files, plus room for outputs
+- About 27 GB of free disk space for Pixal3D and DINOv3 model files, plus room for outputs, and about 6 GB more for the optional AI edit model
 - `uv`, Node.js 20.19+ or 22.12+, npm, Git, `curl` and `lsof`
 - A Hugging Face account with approved access to the gated DINOv3 model
 
@@ -139,12 +140,14 @@ Keep the box snug around the feature. Each side must be at least 32 px, and it m
 
 ```bash
 uv pip install --python .venv/bin/python -r backend/requirements-dev.txt
-.venv/bin/python -m pytest tests/test_backend.py -q
+.venv/bin/python -m pytest tests -q
 
 npm --prefix frontend ci
 npm --prefix frontend test
 npm --prefix frontend run build
 ```
+
+`pytest tests -q` skips the slow tests (mesh operation timings, and the real edit model's chat template, which needs `./scripts/setup_edit_model.sh` first). Run them with `-m slow`.
 
 The inference environment is isolated in `.inference-venv`. The engine is the upstream Pixal3D-MLX project, pinned to the commit in `engine_patches/BASE_COMMIT` and cloned into the git-ignored `engine/` directory. Sculptor's engine changes are kept in `engine_patches/pixal3d-mlx.patch`, which `./scripts/setup_runtime.sh` applies on top of that commit. After editing the engine clone, run `./scripts/refresh_engine_patch.sh` to update the patch. Run `./scripts/setup_runtime.sh` (or use the setup screen) to install or update it.
 
@@ -159,6 +162,7 @@ of mesh operations; it cannot paint or delete the model.
   model (the first accept keeps the original as `model_before_edit.glb` and removes the old STL).
   Versions stay until you discard them.
 - Edits run in `.llm-venv`, one at a time, and are stopped after 20 minutes (`SCULPTOR_EDIT_TIMEOUT_S`).
+  A typical edit takes 1.5 to 4.5 minutes on a 16 GB M2 and peaks at about 6 GB of memory.
   An edit cannot be resumed; a failed one is shown with its error.
 - Requests that name a part ("smooth the head", "make the wings smaller") first find it in rendered
   views, then change only what is inside the part's box. This works on the test model (all 15 eval
@@ -175,13 +179,15 @@ The eval harness is `scripts/eval_edits.py`; `--fake` runs it without the model.
 ## Project layout
 
 ```text
-backend/       FastAPI service: uploads, jobs, setup, STL conversion
+backend/       FastAPI service: uploads, jobs, setup, STL conversion, edit versions
+backend/agent/ The AI edit runner: local model, tool loop and self-check
+backend/meshops/ Mesh operations the edit model can call, with regions, rendering and texture handling
 frontend/      React + TypeScript + Vite interface (vitest tests)
 engine/        Pixal3D-MLX checkout, pinned and patched (git-ignored)
 engine_ext/    Sculptor modules the engine imports (solid rebuild)
 engine_patches/ Pinned engine commit and the patch applied to it
 scripts/       Runtime setup, model download and NAF conversion
-tests/         Backend tests
+tests/         Backend, mesh operation and edit agent tests
 ```
 
 ## Limitations
@@ -191,6 +197,7 @@ tests/         Backend tests
 - One generation runs at a time; the rest wait in the queue. Region refinement and resume also need the engine, so they are refused while a generation is running.
 - 1024 generation is memory-heavy, and 1536 and 2048 more so. Close other large applications first, and keep the laptop plugged in: long runs are slow on battery.
 - The solid rebuild removes features thinner than about one voxel. It fills gaps, so the result is a solid rather than the thin shell the raw mesh describes.
+- AI edits are tested on one model. Finding a named part ("the head", "the wings") depends on the model reading rendered views, so check the before and after views before accepting. The edit's own self-check is cautious and often reports a subtle smoothing as not visible; that costs time, not a wrong result.
 - STL output is not color-preserving, and the diagnostics are a check, not a guarantee of printability. Meshes generated before the solid rebuild are not watertight and should be regenerated.
 
 ## Credits and license
