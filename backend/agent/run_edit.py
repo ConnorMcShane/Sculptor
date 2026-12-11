@@ -69,7 +69,8 @@ def _system_prompt(desc: dict, pick: dict | None, vision: bool) -> str:
         "You edit a 3D model for 3D printing by calling tools. You can change its shape, size, "
         "orientation and base. You cannot change its colours.",
         "Units are millimetres. Axes: x is left-right (width), y is up (height), z is front-back "
-        "(depth). So \"symmetric left to right\" is a mirror on the x axis.",
+        "(depth). So \"symmetric left to right\" is a mirror on the x axis, and turning the model "
+        "to face another way is a rotation about y (rotating about x or z tips it over).",
         "Region coordinates are normalised to the bounding box: 0 is the minimum and 1 the "
         "maximum on each axis.",
         f"The model now (from describe): {json.dumps(desc)}",
