@@ -192,11 +192,14 @@ def _grounding_boxes(reply: str) -> list[list[float]]:
 
 
 def _verdict(reply: str) -> str:
-    """YES or NO from the last non-empty line (the first word of it); anything else is UNCLEAR."""
+    """YES or NO: the first word of the last non-empty line (the prompt asks for the verdict
+    there), else the first word of the reply; anything else is UNCLEAR."""
     lines = [line for line in reply.strip().splitlines() if line.strip()]
-    last = lines[-1] if lines else ""
-    first = re.sub(r"[^A-Za-z]", "", (last.split() or [""])[0]).upper()
-    return first if first in ("YES", "NO") else "UNCLEAR"
+    for line in (lines[-1:] + lines[:1]):
+        word = re.sub(r"[^A-Za-z]", "", (line.split() or [""])[0]).upper()
+        if word in ("YES", "NO"):
+            return word
+    return "UNCLEAR"
 
 
 # --- the run ----------------------------------------------------------------------------------

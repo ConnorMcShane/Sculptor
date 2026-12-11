@@ -158,15 +158,19 @@ def smooth_region(mesh: trimesh.Trimesh, region, strength: float = 0.5, iteratio
     s = require_number("strength", strength, 0, 1)
     n_iter = int(require_number("iterations", iterations, 1, 50))
     lam, mu = 0.5 * s, -0.53 * s
-    faces = np.asarray(mesh.faces, dtype=np.int64)
-    smooth = _neighbour_matrix(len(mesh.vertices), faces)
-    v = np.asarray(mesh.vertices, dtype=np.float64).copy()
-    wcol = w[:, None]
+    # Smooth the merged surface: a textured mesh splits its vertices along UV seams, and
+    # smoothing the copies separately pulls the seams apart (the model stops being a solid).
+    positions = np.asarray(mesh.vertices, dtype=np.float64)
+    unique, inverse = trimesh.grouping.unique_rows(positions, digits=9)
+    faces = inverse[np.asarray(mesh.faces, dtype=np.int64)]
+    smooth = _neighbour_matrix(len(unique), faces)
+    v = positions[unique].copy()
+    wcol = w[unique][:, None]
     for _ in range(n_iter):
         v = v + lam * wcol * (smooth @ v - v)
         v = v + mu * wcol * (smooth @ v - v)
     out = mesh.copy()
-    out.vertices = v
+    out.vertices = v[inverse]
     return _kept(mesh, out, f"Smoothed a region: strength {s:g}, {n_iter} iterations.")
 
 
@@ -346,7 +350,11 @@ def repair(mesh: trimesh.Trimesh) -> OpResult:
     if before["watertight"]:
         return OpResult(mesh=mesh, summary="Nothing to repair: the model is already a closed solid.",
                         texture="kept" if has_texture(mesh) else "none", changed=False)
-    result = _solid_op(mesh, lambda m: m, "")
+    try:
+        result = _solid_op(mesh, lambda m: m, "")
+    except OpError:
+        raise OpError(f"could not close the model: it has {before['open_edges']} open edges that "
+                      "hole filling could not close. Undo the change that opened them instead.") from None
     after = solid.watertight_report(result.mesh)
     result.summary = (f"Made the model a closed solid: open edges {before['open_edges']} -> "
                       f"{after['open_edges']}, watertight {before['watertight']} -> "

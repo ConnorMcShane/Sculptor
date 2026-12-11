@@ -354,3 +354,4 @@ def test_the_verdict_reads_only_the_first_word():
     assert _verdict("It looks like YES") == "UNCLEAR"
     assert _verdict("I checked the head.\n\nYES") == "YES"  # reason first, verdict on the last line
     assert _verdict("Checked the base.\nNO: 1 mm, not 4") == "NO"
+    assert _verdict("YES. The height is 80 mm.\nEverything else is unchanged.") == "YES"  # verdict first

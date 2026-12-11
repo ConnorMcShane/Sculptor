@@ -454,6 +454,10 @@ def evaluate(row: dict, renders: Path | None = None) -> dict:
                 add(f"everything else moves ≤ 0.5 mm (max {moved * 1000:.2f} mm)", moved <= 0.0005)
         if number == 15:
             add(f"self-check verdict recorded ({result['self_check_last']})", result["self_check_last"] is not None)
+        if number in (6, 10, 11, 12, 15):
+            # The angel starts watertight; reshaping a region must not open it (plan 04 review:
+            # smoothing once tore the UV seams open and row 6 still passed).
+            add(f"still watertight (open edges {info['open_edges']})", info["watertight"])
 
     if row.get("edited") and number in BODY_MATCH_ROWS:
         match = body_match(number, row["original"], row["edited"], renders)

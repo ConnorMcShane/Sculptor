@@ -282,3 +282,37 @@ geometry work above, which I have not done.
   box test but misses this.
 - row 11: wings look slightly narrower, with no obvious damage. The check still fails on the
   located box.
+
+## Review of the Haiku part (Opus, 2026-12-11)
+
+- **Smoothing tore the model open (bug in the Opus code, now fixed).** Every `smooth_region`
+  output in the full eval had open edges: row 6 had 7,042, row 10 14,954, row 12 1,044 and
+  row 15 215,280. The angel starts with 0. The cause was that Laplacian smoothing ran on the
+  unmerged mesh, so copies of a vertex along a UV seam got different neighbours and drifted
+  apart. It now smooths merged positions. On the angel with row 10's region: 0 open edges,
+  1.2 s, texture kept. New test:
+  `test_smoothing_a_seam_split_textured_sphere_keeps_it_a_closed_solid`, which fails on the old
+  code.
+- **Row 10's two `repair` calls were not the model ignoring the prompt.** The smoothing had just
+  opened the model, and `repair` then failed with "not a closed solid … try repair first",
+  which sent the model straight back to repair. `repair` now says how many open edges it could
+  not close. Test: `test_repair_that_cannot_close_says_so_without_sending_the_model_back_to_repair`.
+  The smudged face in row 10's render is likely the torn seams.
+- **The eval missed it.** No check measured watertightness after a region edit, so row 6 passed
+  while torn. Rows 6, 10, 11, 12 and 15 now also check "still watertight". Re-evaluating the
+  saved results (no model rerun) gives row 6 FAIL, so the honest tally for the code as run is
+  **tools 10/11, vision 0/4**, not 11/11. Rows 6, 10, 12 and 15 need a rerun on the fixed code.
+- **"11/11" mixed prompts.** Only row 5 was rerun after the axis line was added to the system
+  prompt. The other rows ran on the previous prompt.
+- **The self-check is partly discriminating, not a rubber stamp.** In the full run it said NO
+  on rows 10, 12 and 15 (all real failures) and YES on rows 5, 6 and 11 (also failures), so it
+  caught 3 of 6. A 4-sample calibration was too small to conclude "says YES to everything".
+- **Verdict parser regression (fixed).** Reading only the last line made a verdict-first,
+  multi-line reply UNCLEAR, which would trigger a needless correction turn. It now reads the
+  last line, then the first.
+- **Plan items skipped:** row 9's raw replies were not pasted (E2), and the calibration used
+  rows 1, 3, 9 and 10 instead of rows 1 and 8 (E10).
+- **README fixes:** the panel is "Edit with AI"; versions are not removed on accept.
+- **Handled well:** stopping the full run to look at the self-check, not changing the prompt
+  mid-run, keeping cycle tables, flagging the uncalibrated check, and naming the `locate` depth
+  issue instead of hiding it.

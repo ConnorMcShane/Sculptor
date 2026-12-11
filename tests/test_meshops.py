@@ -458,6 +458,35 @@ def test_describe_counts_a_seam_split_textured_sphere_as_watertight():
     assert data["open_edges"] == 0
 
 
+def test_smoothing_a_seam_split_textured_sphere_keeps_it_a_closed_solid():
+    """Eval rows 6, 10, 12, 15: smoothing moved seam copies apart (thousands of open edges)."""
+    sphere = textured_sphere()
+    rng = np.random.default_rng(0)
+    bumpy = sphere.copy()
+    lo, hi = bumpy.bounds
+    # Same noise for copies of one position, so the seams start closed.
+    _, inverse = trimesh.grouping.unique_rows(bumpy.vertices, digits=9)
+    noise = rng.normal(0, 0.01, (inverse.max() + 1, 3))[inverse]
+    bumpy.vertices = bumpy.vertices + noise
+    assert apply("describe", bumpy).data["watertight"] is True
+    region = {"kind": "box", "min": [0, 0.5, 0], "max": [1, 1, 1]}  # crosses the UV seam
+    smoothed = apply("smooth_region", bumpy, region=region, strength=1.0, iterations=10)
+    data = apply("describe", smoothed.mesh).data
+    assert data["watertight"] is True and data["open_edges"] == 0
+    assert smoothed.texture == "kept"
+    moved = np.abs(smoothed.mesh.vertices - bumpy.vertices).max()
+    assert moved > 1e-4  # it did smooth
+
+
+def test_repair_that_cannot_close_says_so_without_sending_the_model_back_to_repair():
+    torn = trimesh.creation.icosphere(subdivisions=2)
+    torn.update_faces(np.arange(len(torn.faces)) % 3 != 0)  # a third of the faces gone
+    with pytest.raises(OpError) as caught:
+        apply("repair", torn)
+    assert "try repair" not in str(caught.value)
+    assert "open edges" in str(caught.value)
+
+
 def test_touching_edges_are_reported_and_ops_still_work():
     a = trimesh.creation.box(extents=(0.05, 0.05, 0.05))
     b = a.copy()

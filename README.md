@@ -150,13 +150,14 @@ The inference environment is isolated in `.inference-venv`. The engine is the up
 
 ## AI edits (local)
 
-After a model is made, the **Edit** panel changes it from a plain-language instruction, for example
+After a model is made, the **Edit with AI** panel changes it from a plain-language instruction, for example
 "make it 80 mm tall", "add a round base 4 mm thick", "make it symmetric left to right", or "reduce it
 to 100k faces". A local language model (Qwen3.5-9B, 4-bit, through mlx-vlm) chooses from a fixed set
 of mesh operations; it cannot paint or delete the model.
 
-- Each edit is a new version. Versions are kept until you accept one (the accepted model replaces the
-  original, which is kept as a backup) or discard it.
+- Each edit is a new version, starting from the previous one. Accepting a version copies it over the
+  model (the first accept keeps the original as `model_before_edit.glb` and removes the old STL).
+  Versions stay until you discard them.
 - Edits run in `.llm-venv`, one at a time, and are stopped after 20 minutes (`SCULPTOR_EDIT_TIMEOUT_S`).
   An edit cannot be resumed; a failed one is shown with its error.
 - Requests that name a part ("the head") need the model to find it in the rendered views first. Those
