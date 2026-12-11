@@ -634,3 +634,22 @@ def test_each_operation_under_ten_seconds_on_500k_faces(capsys):
     print("TIMINGS_500K", {k: round(v, 2) for k, v in timings.items()})
     slow = {k: round(v, 2) for k, v in timings.items() if v > bars[k]}
     assert not slow, f"over the bar: {slow}"
+
+
+def test_a_located_part_is_edited_inside_its_box_only_and_its_outer_tip_still_moves():
+    """Plan 04, rows 10 and 11: a located wing's scale must not drag the body next to it."""
+    bar = trimesh.creation.box(extents=(1.0, 0.2, 0.2))
+    for _ in range(4):
+        bar = bar.subdivide()
+    lo, hi = bar.bounds
+    n = (bar.vertices - lo) / (hi - lo)
+    region = {"kind": "boxes", "boxes": [{"min": [0.6, 0.0, 0.0], "max": [1.0, 1.0, 1.0]}]}
+    out = apply("scale_region", bar, region=region, factor=0.8).mesh
+    moved = np.linalg.norm(out.vertices - bar.vertices, axis=1)
+    assert moved[n[:, 0] < 0.6 - 1e-9].max() == 0.0  # nothing outside the box moves
+    tip = n[:, 0] > 1 - 1e-9
+    from meshops import regions
+    assert np.all(regions.weights(bar, region)[tip] == 1.0)  # nothing beyond the tip: full weight
+    assert moved[tip].min() > 0.01
+    smoothed = apply("smooth_region", bar, region=region, strength=1.0, iterations=5).mesh
+    assert np.abs(smoothed.vertices - bar.vertices)[n[:, 0] < 0.6 - 1e-9].max() == 0.0

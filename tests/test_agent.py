@@ -294,8 +294,11 @@ def test_locate_returns_a_region_id_that_region_tools_accept(tmp_path):
     source = _cube_glb(tmp_path)
     gen = ScriptedGenerator([
         call("locate", description="the top"),
-        "[[300, 150, 700, 400]]",  # front
-        "[[300, 150, 700, 400]]",  # right
+        # Boxes are in the cropped picture's coordinates (the view cropped to the cube). Full width,
+        # from the top edge to just under the middle: x from the front view and z from the side
+        # view then span the whole cube, so the box holds the upper part of its side faces.
+        "[[0, 0, 1000, 450]]",  # front
+        "[[0, 0, 1000, 450]]",  # right
         call("scale_region", region={"kind": "located", "id": 1}, factor=0.8),
         "Shrunk the top.", "YES",
     ])
@@ -355,3 +358,35 @@ def test_the_verdict_reads_only_the_first_word():
     assert _verdict("I checked the head.\n\nYES") == "YES"  # reason first, verdict on the last line
     assert _verdict("Checked the base.\nNO: 1 mm, not 4") == "NO"
     assert _verdict("YES. The height is 80 mm.\nEverything else is unchanged.") == "YES"  # verdict first
+
+
+def test_grounding_boxes_from_the_cropped_picture_map_back_to_the_whole_view(tmp_path):
+    source = _cube_glb(tmp_path)
+    gen = ScriptedGenerator([
+        call("locate", description="the cube"),
+        "[[0, 0, 1000, 1000]]",  # the whole cropped picture, front
+        "[[0, 0, 1000, 1000]]",  # right
+        "Found it.",
+    ])
+    result, _, _ = edit(tmp_path, source, gen, instruction="find the cube", vision=True)
+    x1, y1, x2, y2 = result["located"][0]["boxes_1000"]["front"][0]
+    # The crop is the cube's silhouette plus a margin, well inside the view: not 0..1000.
+    assert 0 < x1 < 400 and 600 < x2 < 1000 and 0 < y1 < 400 and 600 < y2 < 1000
+    centre = np.array(result["located"][0]["centre_normalised"])
+    assert np.all(np.abs(centre - 0.5) <= 0.02)
+
+
+def test_box_surface_points_match_the_renderers_unproject():
+    from agent.run_edit import _surface_points
+    from meshops import unproject
+    from meshops.render import render
+
+    sphere = trimesh.creation.icosphere(subdivisions=3, radius=0.05)
+    view = render(sphere, ["front"], size=256)[0]
+    points = _surface_points(view, [0, 0, 1000, 1000])
+    assert len(points) == int(np.isfinite(view.depth).sum())  # every model pixel
+    ys, xs = np.nonzero(np.isfinite(view.depth))
+    for i in (0, len(xs) // 2, len(xs) - 1):
+        expected = unproject(view, xs[i] + 0.5, ys[i] + 0.5)
+        assert np.allclose(points[i], expected, atol=1e-9)
+    assert np.allclose(np.linalg.norm(points, axis=1), 0.05, atol=0.002)  # on the surface

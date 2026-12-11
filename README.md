@@ -168,7 +168,7 @@ of mesh operations; it cannot paint or delete the model.
 - "Watertight" means the mesh is a closed solid: no open edges, and manifold3d accepts it. Places where
   separate surfaces touch are reported but allowed, so check a model in your slicer before printing.
 
-Setup: no script creates `.llm-venv` yet. Create it by hand with Python 3.12 and install `backend/requirements-llm.txt` into it; the model downloads from Hugging Face on first use.
+Setup: run `./scripts/setup_edit_model.sh` once. It creates `.llm-venv` (Python 3.12), installs `backend/requirements-llm.txt` and downloads Qwen3.5-9B (4-bit, about 5.6 GB) into the Hugging Face cache.
 The eval harness is `scripts/eval_edits.py`; `--fake` runs it without the model.
 
 ## Project layout

@@ -446,9 +446,12 @@ def evaluate(row: dict, renders: Path | None = None) -> dict:
                 lo, hi = np.array(box["min"]), np.array(box["max"])
                 n = normalised(orig, orig.vertices)
                 inside = np.all((n >= lo) & (n <= hi), axis=1)
-                spread_before = np.ptp(orig.vertices[inside], axis=0).max() if inside.any() else 0
-                spread_after = np.ptp(edited.vertices[inside], axis=0).max() if inside.any() else 0
-                add(f"wings spread shrinks ({spread_before:.4f} -> {spread_after:.4f} m)",
+                # The wingspan: the x extent of the labelled wing vertices. (It used the largest
+                # extent on any axis, which became the body's height once the label covered the
+                # wings' full height; the body is not meant to shrink.)
+                spread_before = np.ptp(orig.vertices[inside][:, 0]) if inside.any() else 0
+                spread_after = np.ptp(edited.vertices[inside][:, 0]) if inside.any() else 0
+                add(f"wingspan (x) shrinks ({spread_before:.4f} -> {spread_after:.4f} m)",
                     spread_after < spread_before)
                 moved = np.abs(edited.vertices[~inside] - orig.vertices[~inside]).max() if (~inside).any() else 0
                 add(f"everything else moves ≤ 0.5 mm (max {moved * 1000:.2f} mm)", moved <= 0.0005)

@@ -180,7 +180,7 @@ def scale_region(mesh: trimesh.Trimesh, region, factor: float) -> OpResult:
     v = np.asarray(mesh.vertices, dtype=np.float64).copy()
     for w in pieces:  # each part (such as each wing) scales about its own centre
         centre = (v * w[:, None]).sum(axis=0) / w.sum()
-        v = centre + (v - centre) * (1.0 + (f - 1.0) * w[:, None])
+        v = v + (v - centre) * ((f - 1.0) * w[:, None])  # weight 0 leaves a vertex exactly as it was
     out = mesh.copy()
     out.vertices = v
     label = f"{len(pieces)} parts" if len(pieces) > 1 else "a region"

@@ -25,18 +25,23 @@ BACKEND = Path(__file__).resolve().parents[1]
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
-from meshops import OpError, apply, contact_sheet, load_glb, save_glb, unproject  # noqa: E402
+from meshops import OpError, apply, contact_sheet, load_glb, save_glb  # noqa: E402
 from meshops.render import VIEW_NAMES, render  # noqa: E402
 from meshops.tools import TOOLS  # noqa: E402
 
 MAX_TOOL_CALLS = 8  # counted calls; a describe answered from cache does not count
 MAX_IDLE = 2  # consecutive calls that change nothing (repeats, cached describes) end the loop
 MAX_SELF_CHECK_ROUNDS = 2  # the first check, then one correction, then a second check
-GROUND_SIZE = 512
+GROUND_SIZE = 512  # contact sheet tiles
+LOCATE_SIZE = 1024  # views for locate: rendered large, then cropped to the model
+CROP_MARGIN = 0.04  # of the view size, around the model's silhouette
 REGION_TOOLS = ("smooth_region", "scale_region")
 BAND_SLACK = 0.02  # a box region counts as a whole-model height band within this of 0 and 1
-SAMPLE_GRID = 7  # unproject a 7 x 7 grid inside each grounding box
-BOX_PAD = 0.10  # pad each located box by this fraction of its size on every side
+MAX_BOX_POINTS = 20000  # surface points kept per grounding box (every model pixel, subsampled)
+SAMPLE_INSET = 0.02  # ignore this fraction of the box at its edges (stray background or neighbours)
+# No extra pad on located boxes: a box region already fades out over 10% of its size beyond its
+# edges (meshops.regions). Padding as well doubled that margin and smoothed the angel's neck
+# along with its head (plan 04, eval row 10).
 
 NUDGE = "If the request is now satisfied, reply with a one-sentence note for the user and no tool call."
 
@@ -46,7 +51,8 @@ LOCATE_TOOL = {
                     "of the robe\", in rendered views. Finds every instance (both wings). Returns "
                     "a region id: then call smooth_region or scale_region with region "
                     "{\"kind\": \"located\", \"id\": <id>}. Call this before any region tool "
-                    "when the user names a part and did not pick a point."),
+                    "when the user names a part and did not pick a point. Pass the part with all "
+                    "the user's words, for example \"the hem of the robe\", not \"the robe\"."),
     "input_schema": {
         "type": "object",
         "properties": {"description": {"type": "string"}},
@@ -88,7 +94,7 @@ def _system_prompt(desc: dict, pick: dict | None, vision: bool) -> str:
     ]
     if vision and pick is None:
         lines.append("4. When the request names a part of the model, call locate with that part "
-                     "first, then use the region it returns. Use a box region only for a height "
+                     "in the user's words first, then use the region it returns. Use a box region only for a height "
                      "band across the whole model, such as the bottom 10%.")
     else:
         lines.append("4. Use the region that matches the request.")
@@ -289,7 +295,7 @@ def _views(run: Run, names=("front", "right", "three_quarter")):
     missing = [n for n in names if n not in run._views]
     if missing:
         started = time.time()
-        for v in render(run.current, missing, size=GROUND_SIZE, shading="lit"):
+        for v in render(run.current, missing, size=LOCATE_SIZE, shading="lit"):
             run._views[v.name] = v
         run.render_seconds += time.time() - started
     return run._views
@@ -298,27 +304,56 @@ def _views(run: Run, names=("front", "right", "three_quarter")):
 # --- locate ------------------------------------------------------------------------------------
 
 
+def _crop(view) -> tuple[int, int, int, int]:
+    """The model's silhouette in the view, with a margin: (x0, y0, x1, y1) in pixels."""
+    ys, xs = np.nonzero(np.isfinite(view.depth))
+    if len(xs) == 0:
+        return 0, 0, view.size, view.size
+    margin = int(CROP_MARGIN * view.size)
+    return (max(0, int(xs.min()) - margin), max(0, int(ys.min()) - margin),
+            min(view.size, int(xs.max()) + 1 + margin), min(view.size, int(ys.max()) + 1 + margin))
+
+
 def _ground(run: Run, view, description: str) -> list[list[float]]:
+    """Boxes for the part in 0-1000 coordinates of the whole view. The model sees the view cropped
+    to the model, so a small part gets more pixels (the angel fills ~40% of an uncropped view)."""
+    x0, y0, x1, y1 = _crop(view)
+    picture = Image.fromarray(view.rgb[y0:y1, x0:x1])
     prompt = (f"Find {description} in this picture of a 3D model. Give one bounding box for each "
               "separate instance (for example one per wing) as a JSON list of [x1, y1, x2, y2] "
               "boxes in 0-1000 coordinates, where (0, 0) is the top-left corner. Reply with only "
               "the list.")
-    reply, _ = _generate(run, [{"role": "user", "content": prompt}], "locate",
-                         images=[Image.fromarray(view.rgb)])
-    return _grounding_boxes(reply)
+    reply, _ = _generate(run, [{"role": "user", "content": prompt}], "locate", images=[picture])
+    scale = 1000.0 / view.size
+    return [[(x0 + bx1 / 1000 * (x1 - x0)) * scale, (y0 + by1 / 1000 * (y1 - y0)) * scale,
+             (x0 + bx2 / 1000 * (x1 - x0)) * scale, (y0 + by2 / 1000 * (y1 - y0)) * scale]
+            for bx1, by1, bx2, by2 in _grounding_boxes(reply)]
 
 
 def _surface_points(view, box) -> np.ndarray:
-    """Visible surface points under a grid inside the box (shrunk 10% to avoid the edges)."""
+    """The visible surface under every model pixel in the box (inset a little from its edges).
+
+    Every pixel, not a coarse grid: a 7 x 7 grid under-measured a part by up to a grid step on
+    each side, which then needed padding (plan 04, eval rows 10 and 11)."""
     x1, y1, x2, y2 = (v * view.size / 1000.0 for v in box)
-    dx, dy = 0.1 * (x2 - x1), 0.1 * (y2 - y1)
-    points = []
-    for x in np.linspace(x1 + dx, x2 - dx, SAMPLE_GRID):
-        for y in np.linspace(y1 + dy, y2 - dy, SAMPLE_GRID):
-            p = unproject(view, float(x), float(y))
-            if p is not None:
-                points.append(p)
-    return np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    dx, dy = SAMPLE_INSET * (x2 - x1), SAMPLE_INSET * (y2 - y1)
+    c0, c1 = int(np.clip(np.floor(x1 + dx), 0, view.size)), int(np.clip(np.ceil(x2 - dx), 0, view.size))
+    r0, r1 = int(np.clip(np.floor(y1 + dy), 0, view.size)), int(np.clip(np.ceil(y2 - dy), 0, view.size))
+    depth = view.depth[r0:r1, c0:c1]
+    ys, xs = np.nonzero(np.isfinite(depth))
+    if len(xs) == 0:
+        return np.zeros((0, 3))
+    if len(xs) > MAX_BOX_POINTS:
+        keep = np.linspace(0, len(xs) - 1, MAX_BOX_POINTS).astype(int)
+        xs, ys = xs[keep], ys[keep]
+    px, py = xs + c0, ys + r0
+    d = depth[ys, xs]
+    near, far = view.extra["near"], view.extra["far"]
+    z_ndc = (far + near - 2 * near * far / d) / (far - near)
+    ndc = np.stack([(px + 0.5) / view.size * 2 - 1, 1 - (py + 0.5) / view.size * 2, z_ndc,
+                    np.ones_like(z_ndc)], axis=1)
+    world = ndc @ np.linalg.inv(view.proj @ view.view).T
+    return world[:, :3] / world[:, 3:4]
 
 
 def _span(values: np.ndarray) -> tuple[float, float]:
@@ -375,10 +410,8 @@ def _locate(run: Run, description: str) -> dict:
 
     normalised = []
     for box_lo, box_hi in world_boxes:
-        size = box_hi - box_lo
-        pad = np.maximum(BOX_PAD * size, 0.02 * extents)
-        n_lo = np.clip((box_lo - pad - lo) / extents, 0.0, 1.0)
-        n_hi = np.clip((box_hi + pad - lo) / extents, 0.0, 1.0)
+        n_lo = np.clip((box_lo - lo) / extents, 0.0, 1.0)
+        n_hi = np.clip((box_hi - lo) / extents, 0.0, 1.0)
         n_hi = np.maximum(n_hi, n_lo + 1e-3)
         normalised.append({"min": [round(float(v), 4) for v in n_lo],
                            "max": [round(float(v), 4) for v in n_hi]})
