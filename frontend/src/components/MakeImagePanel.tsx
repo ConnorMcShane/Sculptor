@@ -1,0 +1,169 @@
+import { useEffect, useState } from 'react'
+import type { FormEvent } from 'react'
+import { ImagePlus, ListPlus, Sparkles, X } from 'lucide-react'
+import { IMAGE_PROMPT_LIMIT, IMAGE_REFERENCE_LIMIT } from '../api'
+import type { ImageRequest } from '../api'
+
+export const REFERENCE_LIMIT_MESSAGE = `Use at most ${IMAGE_REFERENCE_LIMIT} reference images.`
+
+/** Adds files to the references without going over the limit. Refused files are reported. */
+export function addReferences(current: File[], incoming: File[]): { refs: File[]; refused: boolean } {
+  const room = Math.max(0, IMAGE_REFERENCE_LIMIT - current.length)
+  const accepted = incoming.slice(0, room)
+  return { refs: [...current, ...accepted], refused: incoming.length > room }
+}
+
+/** Whether the make-image form can be sent. */
+export function canSubmitImage(prompt: string): boolean {
+  const trimmed = prompt.trim()
+  return trimmed.length >= 1 && trimmed.length <= IMAGE_PROMPT_LIMIT
+}
+
+const ASPECTS: ImageRequest['aspect'][] = ['3:4', '1:1', '2:3']
+const SIZES: ImageRequest['size'][] = [1024, 768, 512]
+
+/** The left-rail form for making images locally. */
+export function MakeImagePanel({
+  busy,
+  onSubmit,
+}: {
+  /** True while other jobs are running or queued, so the button says "Add to queue". */
+  busy: boolean
+  onSubmit: (input: ImageRequest) => Promise<void>
+}) {
+  const [prompt, setPrompt] = useState('')
+  const [refs, setRefs] = useState<File[]>([])
+  const [count, setCount] = useState(2)
+  const [size, setSize] = useState<ImageRequest['size']>(1024)
+  const [aspect, setAspect] = useState<ImageRequest['aspect']>('3:4')
+  const [seedText, setSeedText] = useState('')
+  const [refusedNote, setRefusedNote] = useState<string | null>(null)
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [previews, setPreviews] = useState<string[]>([])
+
+  useEffect(() => {
+    const urls = refs.map((file) => URL.createObjectURL(file))
+    setPreviews(urls)
+    return () => urls.forEach((url) => URL.revokeObjectURL(url))
+  }, [refs])
+
+  const seed = seedText.trim() === '' ? null : Number(seedText)
+  const seedValid = seed === null || (Number.isInteger(seed) && seed >= 0)
+  const canSend = canSubmitImage(prompt) && seedValid && !submitting
+
+  function addFiles(files: FileList | null) {
+    if (!files || files.length === 0) return
+    const result = addReferences(refs, Array.from(files))
+    setRefs(result.refs)
+    setRefusedNote(result.refused ? REFERENCE_LIMIT_MESSAGE : null)
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (!canSend) return
+    setSubmitting(true)
+    setError(null)
+    try {
+      await onSubmit({ prompt, count, size, aspect, seed, refs })
+      setPrompt('')
+      setRefs([])
+      setRefusedNote(null)
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Could not make the image.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <form className="image-form" onSubmit={submit} aria-label="Make image">
+      <label className="image-field">
+        <span>PROMPT</span>
+        <textarea
+          value={prompt}
+          maxLength={IMAGE_PROMPT_LIMIT}
+          rows={4}
+          placeholder="A cheerful ceramic garden gnome, full body, plain white background, studio light"
+          onChange={(event) => setPrompt(event.target.value)}
+        />
+        <small>{prompt.length} / {IMAGE_PROMPT_LIMIT}</small>
+      </label>
+
+      <div className="image-field">
+        <span>REFERENCES (OPTIONAL, UP TO {IMAGE_REFERENCE_LIMIT})</span>
+        <div className="ref-tray">
+          {refs.map((file, index) => (
+            <div className="ref-thumb" key={`${file.name}-${index}`}>
+              {previews[index] && <img src={previews[index]} alt={`Reference ${index + 1}: ${file.name}`} />}
+              <button
+                type="button"
+                aria-label={`Remove reference ${index + 1}`}
+                onClick={() => setRefs(refs.filter((_, position) => position !== index))}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          ))}
+          {refs.length < IMAGE_REFERENCE_LIMIT && (
+            <label className="ref-add">
+              <ImagePlus size={16} />
+              <span>Add</span>
+              <input
+                className="visually-hidden"
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                multiple
+                onChange={(event) => {
+                  addFiles(event.target.files)
+                  event.target.value = ''
+                }}
+              />
+            </label>
+          )}
+        </div>
+        {refusedNote && <small className="field-error" role="alert">{refusedNote}</small>}
+      </div>
+
+      <div className="image-options">
+        <label>
+          <span>COUNT</span>
+          <select value={count} onChange={(event) => setCount(Number(event.target.value))}>
+            {[1, 2, 3, 4].map((value) => <option key={value} value={value}>{value}</option>)}
+          </select>
+        </label>
+        <label>
+          <span>SIZE</span>
+          <select value={size} onChange={(event) => setSize(Number(event.target.value) as ImageRequest['size'])}>
+            {SIZES.map((value) => <option key={value} value={value}>{value} px</option>)}
+          </select>
+        </label>
+        <label>
+          <span>ASPECT</span>
+          <select value={aspect} onChange={(event) => setAspect(event.target.value as ImageRequest['aspect'])}>
+            {ASPECTS.map((value) => <option key={value} value={value}>{value}</option>)}
+          </select>
+        </label>
+        <label>
+          <span>SEED</span>
+          <input
+            inputMode="numeric"
+            placeholder="Random"
+            value={seedText}
+            onChange={(event) => setSeedText(event.target.value.replace(/[^0-9]/g, ''))}
+          />
+        </label>
+      </div>
+      {!seedValid && <small className="field-error">The seed must be a whole number.</small>}
+
+      <p className="image-note">Runs on this Mac. Each image takes about 1 to 3 minutes at 1024 px.</p>
+      {error && <p className="inline-error" role="alert">{error}</p>}
+
+      <button className="button button-generate" type="submit" disabled={!canSend}>
+        {busy ? <ListPlus size={17} /> : <Sparkles size={17} />}
+        {busy ? 'Add to queue' : 'Make image'}
+        <span>↗</span>
+      </button>
+    </form>
+  )
+}

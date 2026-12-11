@@ -1,9 +1,11 @@
 import {
+  Image as ImageGlyph,
   Download,
   FolderClock,
   RotateCcw,
   Trash2,
 } from 'lucide-react'
+import { api, imageSettingsOf } from '../api'
 import type { GenerationJob } from '../api'
 import { dateLabel, formatBytes } from '../format'
 
@@ -51,12 +53,22 @@ export function HistoryPage({
             <div className={`history-row ${selectedId === job.id ? 'selected' : ''}`} key={job.id}>
               <button className="history-source" onClick={() => onOpen(job)}>
                 <span className="history-thumb">
-                  <img src={`/api/jobs/${job.id}/original`} alt="" />
+                  {job.kind === 'image' ? (
+                    job.candidates?.includes(1) ? (
+                      <img src={api.candidateUrl(job.id, 1)} alt="" />
+                    ) : (
+                      <ImageGlyph size={18} aria-hidden="true" />
+                    )
+                  ) : (
+                    <img src={`/api/jobs/${job.id}/original`} alt="" />
+                  )}
                 </span>
                 <span>
                   <b>{job.original_name}</b>
                   <small>
-                    {job.image.width} × {job.image.height} · {formatBytes(job.image.size_bytes)}
+                    {job.kind === 'image'
+                      ? `${imageSettingsOf(job)?.count ?? 0} image(s) · ${imageSettingsOf(job)?.width ?? '?'} × ${imageSettingsOf(job)?.height ?? '?'}`
+                      : job.image ? `${job.image.width} × ${job.image.height} · ${formatBytes(job.image.size_bytes)}` : null}
                   </small>
                 </span>
               </button>

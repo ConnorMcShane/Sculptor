@@ -3,5 +3,14 @@ uvicorn[standard]>=0.34
 python-multipart>=0.0.20
 pillow>=11
 psutil>=6
-trimesh>=4
-scipy>=1.11
+numpy==2.5.5
+scipy==1.18.1
+# Mesh ops (backend/meshops), also run by the tests in this venv. Keep in step with
+# requirements-llm.txt, which runs the same code for the edit runner.
+trimesh==5.2.4
+manifold3d==4.0.0
+moderngl==5.13.0
+xatlas==0.0.11
+rtree==1.4.1
+shapely==2.2.0
+networkx==3.7

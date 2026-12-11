@@ -10,9 +10,11 @@ import time
 import uuid
 import zipfile
 import json
+import secrets
+from io import BytesIO
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import numpy as np
 import psutil
@@ -22,6 +24,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from PIL import Image, UnidentifiedImageError
+
+from backend import edits as edit_store
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_ROOT = Path(os.environ.get(
@@ -163,19 +167,118 @@ def _job_dir(job_id: str) -> Path:
     return path
 
 
-def _read_registry() -> dict[str, dict[str, Any]]:
+JOB_KINDS = ("shape", "image", "edit")
+# The LLM runner (mlx-vlm and the renderer) lives in .llm-venv. SCULPTOR_LLM_PYTHON overrides it,
+# which the tests use with a fake runner.
+LLM_PYTHON = Path(os.environ.get("SCULPTOR_LLM_PYTHON", PROJECT_ROOT / ".llm-venv" / "bin" / "python"))
+# An edit runner that has not finished in this many seconds is stopped and its job fails.
+EDIT_TIMEOUT_S = float(os.environ.get("SCULPTOR_EDIT_TIMEOUT_S", "1200"))
+
+
+class RunnerTimeout(Exception):
+    """A runner went past its wall-clock limit and was stopped."""
+
+
+def _stop_group(pid: int, grace: float = 5.0, process: subprocess.Popen | None = None) -> None:
+    """SIGTERM the process group, then SIGKILL it if it is still there after `grace` seconds.
+
+    With the Popen, waiting on it also reaps the leader. Without it (a pid from the registry),
+    the group is polled; EPERM there means only an unreaped leader is left, so it is done.
+    """
     try:
-        data = json.loads(REGISTRY_PATH.read_text())
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    if process is not None:
+        try:
+            process.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        deadline = time.time() + grace
+        while time.time() < deadline:
+            try:
+                os.killpg(pid, 0)
+            except (ProcessLookupError, PermissionError):
+                return
+            time.sleep(0.1)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    if process is not None:
+        process.wait()
+BACKEND_DIR = Path(__file__).resolve().parent
+MAX_INSTRUCTION_CHARACTERS = 1000
+DEFAULT_JOB_KIND = "shape"
+# Local image making (FLUX.2 klein 4B, 4-bit). SCULPTOR_MFLUX_BIN names the folder
+# that holds the mflux-generate-flux2 and -edit commands; tests point it at fakes.
+IMAGE_VENV_BIN = PROJECT_ROOT / ".image-venv" / "bin"
+IMAGE_STEPS = 4              # klein is distilled for 4 steps
+IMAGE_SIZES = (512, 768, 1024)
+IMAGE_ASPECTS = {"1:1": (1, 1), "3:4": (3, 4), "2:3": (2, 3)}
+IMAGE_MAX_COUNT = 4
+IMAGE_MAX_REFS = 3
+PROMPT_MAX_CHARACTERS = 2000
+
+
+def _mflux_bin_dir() -> Path:
+    return Path(os.environ.get("SCULPTOR_MFLUX_BIN", IMAGE_VENV_BIN)).expanduser()
+
+
+def _image_model_dir() -> Path:
+    return DATA_ROOT / "models" / "flux2-klein-4b-q4"
+
+
+def inspect_image_setup() -> dict[str, Any]:
+    runtime = (_mflux_bin_dir() / "mflux-generate-flux2").is_file()
+    model = (_image_model_dir() / "mflux_model.json").is_file()
+    return {"ready": runtime and model, "runtime_installed": runtime, "model_saved": model}
+
+
+def image_dimensions(size: int, aspect: str) -> tuple[int, int]:
+    """Width and height for a size (the longest side) and aspect, rounded to multiples of 16."""
+    width_ratio, height_ratio = IMAGE_ASPECTS[aspect]
+    longest = max(width_ratio, height_ratio)
+    width = max(16, round(size * width_ratio / longest / 16) * 16)
+    height = max(16, round(size * height_ratio / longest / 16) * 16)
+    return width, height
+
+
+def _outputs_ready(job: dict[str, Any]) -> bool:
+    """Whether a job has everything it was asked to make on disk."""
+    directory = JOBS_ROOT / job["id"]
+    if job.get("kind", DEFAULT_JOB_KIND) == "image":
+        count = int((job.get("settings") or {}).get("count", 0))
+        return count > 0 and all((directory / "candidates" / f"c{n}.png").is_file() for n in range(1, count + 1))
+    return (directory / "model.glb").is_file()
+
+
+def _candidate_numbers(job: dict[str, Any]) -> list[int]:
+    count = int((job.get("settings") or {}).get("count", 0))
+    directory = JOBS_ROOT / job["id"] / "candidates"
+    return [n for n in range(1, count + 1) if (directory / f"c{n}.png").is_file()]
+
+
+def _read_registry(path: Path) -> dict[str, dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    for job in data.values():
+        if isinstance(job, dict):
+            job.setdefault("kind", DEFAULT_JOB_KIND)
+    return data
 
 
-def _write_registry(jobs: dict[str, dict[str, Any]]) -> None:
-    DATA_ROOT.mkdir(parents=True, exist_ok=True)
-    temp_path = REGISTRY_PATH.with_suffix(".tmp")
+def _write_registry(jobs: dict[str, dict[str, Any]], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_suffix(".tmp")
     temp_path.write_text(json.dumps(jobs, indent=2))
-    os.replace(temp_path, REGISTRY_PATH)
+    os.replace(temp_path, path)
 
 
 def _process_matches(job: dict[str, Any]) -> bool:
@@ -188,6 +291,7 @@ def _process_matches(job: dict[str, Any]) -> bool:
         return False
     is_pixal_command = any(name in command for name in (
         "generate_pixal3d.py", "resume_pixal3d.py", "sculptor_ext.detail_input",
+        "mflux-generate-flux2", "agent.run_edit",
     ))
     return is_pixal_command and job["id"] in command
 
@@ -238,23 +342,30 @@ class JobManager:
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         # Jobs marked running whose process has not been registered yet.
         self.starting: set[str] = set()
-        self.jobs = _read_registry()
+        self.registry_path = REGISTRY_PATH
+        self.jobs = _read_registry(self.registry_path)
+        # Runner per job kind. Each takes (job_id, input_path) and runs the job to the end.
+        self.runners: dict[str, Callable[[str, Path | None], None]] = {
+            "shape": self._run, "image": self._run_images, "edit": self._run_edit,
+        }
         self.recover()
 
     def save(self) -> None:
-        _write_registry(self.jobs)
+        # The path is fixed when the manager is made, so a background thread that
+        # finishes late can never write into a different registry.
+        _write_registry(self.jobs, self.registry_path)
 
     def recover(self) -> None:
         changed = False
         for job in self.jobs.values():
             if job.get("status") != "running":
                 continue
-            if job.get("pid") is None and not job.get("phase") and not (JOBS_ROOT / job["id"] / "model.glb").is_file():
+            if job.get("pid") is None and not job.get("phase") and not _outputs_ready(job):
                 # Dequeued but never launched before the server stopped: queue it again, first.
                 job.update(status="queued", stage="Queued", started_at=None, queue_rank=-1)
             elif _process_matches(job):
                 job["stage"] = "Recovered running process"
-            elif (JOBS_ROOT / job["id"] / "model.glb").is_file():
+            elif _outputs_ready(job):
                 job.update(status="completed", stage="Complete", finished_at=_now())
                 if job.get("phase"):
                     job.update(phase=None, error="Region refinement was interrupted; the previous model is unchanged.")
@@ -276,6 +387,8 @@ class JobManager:
                     if job.get("phase") and (JOBS_ROOT / job["id"] / "model.glb").is_file():
                         job.update(status="completed", stage="Complete", phase=None, finished_at=_now(),
                                    error="Region refinement was interrupted; the previous model is unchanged.")
+                    elif job.get("kind") == "image" and _outputs_ready(job):
+                        job.update(status="completed", stage="Complete", finished_at=_now())
                     else:
                         job.update(status="failed", stage="Interrupted", finished_at=_now())
                         job["error"] = "The inference process is no longer running."
@@ -300,6 +413,7 @@ class JobManager:
         (job_dir / "settings.json").write_text(settings.model_dump_json(indent=2))
         job = {
             "id": job_id,
+            "kind": DEFAULT_JOB_KIND,
             "status": "queued",
             "stage": "Queued",
             "created_at": _now(),
@@ -319,6 +433,252 @@ class JobManager:
             self.save()
         self.dispatch()
         return self.public(job)
+
+    def create_image(
+        self,
+        prompt: str,
+        refs: list[tuple[bytes, str]],
+        count: int,
+        size: int,
+        aspect: str,
+        seed: int | None,
+    ) -> dict[str, Any]:
+        """Add an image job to the queue. It makes `count` candidates, one run each."""
+        setup = inspect_image_setup()
+        if not setup["ready"]:
+            raise HTTPException(409, {"message": "Set up the image model before making images.", "image": setup})
+        if shutil.disk_usage(DATA_ROOT.parent).free < MIN_GENERATION_DISK_BYTES:
+            raise HTTPException(507, "Free at least 2 GB of disk space before making images.")
+
+        job_id = str(uuid.uuid4())
+        job_dir = JOBS_ROOT / job_id
+        job_dir.mkdir(parents=True)
+        (job_dir / "candidates").mkdir()
+        (job_dir / "prompt.txt").write_text(prompt)
+        if refs:
+            (job_dir / "refs").mkdir()
+            for number, (content, suffix) in enumerate(refs, start=1):
+                (job_dir / "refs" / f"ref{number}{suffix}").write_bytes(content)
+        width, height = image_dimensions(size, aspect)
+        settings = {
+            "prompt": prompt, "count": count, "size": size, "aspect": aspect,
+            "width": width, "height": height, "steps": IMAGE_STEPS, "refs": len(refs),
+            # A chosen seed is kept exactly; otherwise one is picked now and recorded.
+            "seed": seed if seed is not None else secrets.randbelow(2**31),
+        }
+        (job_dir / "settings.json").write_text(json.dumps(settings, indent=2))
+        job = {
+            "id": job_id,
+            "kind": "image",
+            "status": "queued",
+            "stage": "Queued",
+            "created_at": _now(),
+            "started_at": None,
+            "finished_at": None,
+            "duration_seconds": None,
+            "pid": None,
+            "original_name": prompt[:60],
+            "image": None,
+            "settings": settings,
+            "error": None,
+        }
+        with self.lock:
+            ranks = [item.get("queue_rank", 0) for item in self.queued()]
+            job["queue_rank"] = max(ranks) + 1 if ranks else 0
+            self.jobs[job_id] = job
+            self.save()
+        self.dispatch()
+        return self.public(job)
+
+    def _image_command(self, job: dict[str, Any], index: int) -> list[str]:
+        settings = job["settings"]
+        job_dir = JOBS_ROOT / job["id"]
+        refs = sorted((job_dir / "refs").glob("ref*")) if (job_dir / "refs").is_dir() else []
+        binary = "mflux-generate-flux2-edit" if refs else "mflux-generate-flux2"
+        command = [
+            str(_mflux_bin_dir() / binary),
+            "--model", str(_image_model_dir()),
+            "--prompt", settings["prompt"],
+            "--width", str(settings["width"]), "--height", str(settings["height"]),
+            "--steps", str(settings["steps"]),
+            # Candidate n uses seed + n - 1, so a job's candidates are reproducible one by one.
+            "--seed", str(settings["seed"] + index - 1),
+            "--low-ram",
+            "--output", str(job_dir / "candidates" / f"c{index}.png"),
+        ]
+        if refs:
+            command.extend(["--image-paths", *map(str, refs)])
+        return command
+
+    def _run_images(self, job_id: str, _input_path: Path | None) -> None:
+        """Make each candidate in turn. Cancel stops after the running candidate."""
+        job = self.jobs[job_id]
+        count = job["settings"]["count"]
+        error: str | None = None
+        try:
+            env = os.environ.copy()
+            for index in range(1, count + 1):
+                if job.get("status") == "cancelled":
+                    break
+                command = self._image_command(job, index)
+                return_code = self._spawn(
+                    job, command, start_stage=f"Making image {index} of {count}",
+                    cwd=JOBS_ROOT / job_id, env=env,
+                )
+                with self.lock:
+                    self.processes.pop(job_id, None)
+                if job.get("status") == "cancelled":
+                    break
+                if return_code != 0 or not (JOBS_ROOT / job_id / "candidates" / f"c{index}.png").is_file():
+                    lines = _tail(_log_path(job_id))
+                    detail = next((line.strip() for line in reversed(lines) if line.strip()),
+                                  "No diagnostic output was captured.")
+                    error = _actionable_error(detail, lines)
+                    break
+            with self.lock:
+                self.processes.pop(job_id, None)
+                self.starting.discard(job_id)
+                job["finished_at"] = _now()
+                job["duration_seconds"] = round(time.time() - job["started_at"], 1)
+                if job.get("status") == "cancelled":
+                    job["stage"] = "Cancelled"
+                elif error is None and _outputs_ready(job):
+                    job.update(status="completed", stage="Complete", error=None)
+                else:
+                    job.update(status="failed", stage="Failed", error=error or "Not every image was written.")
+                self.save()
+        except Exception as failure:
+            with self.lock:
+                self.processes.pop(job_id, None)
+                self.starting.discard(job_id)
+                job.update(status="failed", stage="Failed", finished_at=_now(),
+                           error=f"Could not start the image model: {failure}")
+                self.save()
+        self.dispatch()
+
+    def _pending_edit_numbers(self, parent_id: str) -> list[int]:
+        with self.lock:
+            return [
+                job["settings"]["version"] for job in self.jobs.values()
+                if job.get("kind") == "edit" and job.get("settings", {}).get("parent") == parent_id
+                and job.get("status") in ("queued", "running")
+            ]
+
+    def edit_running(self, parent_id: str) -> bool:
+        with self.lock:
+            return any(
+                job.get("kind") == "edit" and job.get("status") == "running"
+                and job.get("settings", {}).get("parent") == parent_id
+                for job in self.jobs.values()
+            )
+
+    def create_edit(self, parent_id: str, instruction: str, pick: dict[str, Any] | None,
+                    vision: bool) -> dict[str, Any]:
+        """Queue an edit of a finished model. Its version number is reserved now."""
+        with self.lock:
+            parent = self.jobs.get(parent_id)
+            if not parent:
+                raise HTTPException(404, "Generation not found.")
+            if parent.get("kind", DEFAULT_JOB_KIND) != "shape":
+                raise HTTPException(409, "Edits apply to 3D models, not to images.")
+            if parent.get("status") != "completed" or not (JOBS_ROOT / parent_id / "model.glb").is_file():
+                raise HTTPException(409, "Edits need a finished model. This one is not complete.")
+            parent_dir = JOBS_ROOT / parent_id
+            number = edit_store.next_number(parent_dir, self._pending_edit_numbers(parent_id))
+            job_id = str(uuid.uuid4())
+            job_dir = JOBS_ROOT / job_id
+            job_dir.mkdir(parents=True)
+            (job_dir / "instruction.txt").write_text(instruction)
+            settings = {
+                "instruction": instruction, "pick": pick, "vision": vision,
+                "parent": parent_id, "version": number,
+            }
+            job = {
+                "id": job_id, "kind": "edit", "status": "queued", "stage": "Queued",
+                "created_at": _now(), "started_at": None, "finished_at": None,
+                "duration_seconds": None, "pid": None,
+                "original_name": f"Edit: {instruction[:40]}", "image": None,
+                "settings": settings, "error": None,
+            }
+            ranks = [item.get("queue_rank", 0) for item in self.queued()]
+            job["queue_rank"] = max(ranks) + 1 if ranks else 0
+            self.jobs[job_id] = job
+            self.save()
+        self.dispatch()
+        return self.public(job)
+
+    def _edit_command(self, job: dict[str, Any], source: Path) -> list[str]:
+        settings = job["settings"]
+        job_dir = JOBS_ROOT / job["id"]
+        parent_dir = JOBS_ROOT / settings["parent"]
+        pick = json.dumps(settings["pick"]) if settings.get("pick") else "none"
+        return [
+            str(LLM_PYTHON), "-m", "agent.run_edit",
+            "--source", str(source),
+            "--instruction-file", str(job_dir / "instruction.txt"),
+            "--pick", pick,
+            "--out", str(job_dir / "out.glb"),
+            "--log", str(job_dir / "run.json"),
+            "--vision", "on" if settings.get("vision", True) else "off",
+            "--sheets", str(edit_store.views_dir(parent_dir, settings["version"])),
+        ]
+
+    def _run_edit(self, job_id: str, _input_path: Path | None) -> None:
+        job = self.jobs[job_id]
+        settings = job["settings"]
+        parent_dir = JOBS_ROOT / settings["parent"]
+        number = settings["version"]
+        job_dir = JOBS_ROOT / job_id
+        error: str | None = None
+        record: dict[str, Any] | None = None
+        try:
+            source = edit_store.source_for(parent_dir, number, parent_dir / "model.glb")
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(BACKEND_DIR) + os.pathsep + env.get("PYTHONPATH", "")
+            env["PYTHONUNBUFFERED"] = "1"
+            command = self._edit_command(job, source)
+            return_code = self._spawn(job, command, start_stage="Reading the model",
+                                      cwd=BACKEND_DIR, env=env, timeout=EDIT_TIMEOUT_S)
+            with self.lock:
+                self.processes.pop(job_id, None)
+            run_path = job_dir / "run.json"
+            if job.get("status") == "cancelled":
+                pass  # Nothing is written: the number is free again.
+            elif return_code != 0 or not run_path.is_file():
+                lines = _tail(_log_path(job_id))
+                detail = next((line.strip() for line in reversed(lines) if line.strip()),
+                              "No diagnostic output was captured.")
+                error = _actionable_error(detail, lines)
+            else:
+                run = json.loads(run_path.read_text())
+                record = _version_record(number, settings, run)
+                if run.get("status") == "changed" and (job_dir / "out.glb").is_file():
+                    edit_store.write_version(parent_dir, number, record, job_dir / "out.glb")
+                else:
+                    edit_store.write_version(parent_dir, number, record, None)
+        except RunnerTimeout:
+            minutes = EDIT_TIMEOUT_S / 60
+            error = f"The edit took too long and was stopped (limit {minutes:g} min)."
+        except Exception as failure:
+            error = f"Could not run the edit: {failure}"
+        with self.lock:
+            self.processes.pop(job_id, None)
+            self.starting.discard(job_id)
+            job["finished_at"] = _now()
+            job["duration_seconds"] = round(time.time() - job["started_at"], 1)
+            if job.get("status") == "cancelled":
+                job["stage"] = "Cancelled"
+            elif error is not None:
+                edit_store.write_version(parent_dir, number, {
+                    "number": number, "instruction": settings["instruction"], "pick": settings.get("pick"),
+                    "status": "failed", "error": error, "tool_calls": [], "note": "",
+                    "created_at": _now(), "self_check": [],
+                }, None)
+                job.update(status="failed", stage="Failed", error=error)
+            else:
+                job.update(status="completed", stage="Complete", error=None)
+            self.save()
+        self.dispatch()
 
     def queued(self) -> list[dict[str, Any]]:
         """Queued jobs in the order they will run."""
@@ -349,21 +709,29 @@ class JobManager:
                     return
                 job = queue[0]
                 job_dir = JOBS_ROOT / job["id"]
-                input_path = next(job_dir.glob("original.*"), None)
-                if input_path is None:
-                    job.update(status="failed", stage="Failed", finished_at=_now(), queue_rank=None,
-                               error="The queued image is missing.")
-                    self.save()
-                    continue  # Try the next one.
+                input_path = None
+                if job.get("kind", DEFAULT_JOB_KIND) == "shape":
+                    input_path = next(job_dir.glob("original.*"), None)
+                    if input_path is None:
+                        job.update(status="failed", stage="Failed", finished_at=_now(), queue_rank=None,
+                                   error="The queued image is missing.")
+                        self.save()
+                        continue  # Try the next one.
                 if psutil.virtual_memory().available < MIN_AVAILABLE_MEMORY_BYTES:
                     if job.get("stage") != MEMORY_WAIT_STAGE:
                         job["stage"] = MEMORY_WAIT_STAGE
                         self.save()
                     return  # The queue loop tries again shortly.
+                runner = self.runners.get(job.get("kind", DEFAULT_JOB_KIND))
+                if runner is None:
+                    job.update(status="failed", stage="Failed", finished_at=_now(), queue_rank=None,
+                               error=f"Unknown job kind: {job.get('kind')}.")
+                    self.save()
+                    continue  # Try the next one.
                 job.update(status="running", stage="Queued", started_at=time.time(), queue_rank=None)
                 self.starting.add(job["id"])
                 self.save()
-            thread = threading.Thread(target=self._run, args=(job["id"], input_path), daemon=True)
+            thread = threading.Thread(target=runner, args=(job["id"], input_path), daemon=True)
             thread.start()
             return
 
@@ -408,6 +776,23 @@ class JobManager:
             job, command, action="start", fallback="No diagnostic output was captured.",
             start_stage="Loading local model weights",
         )
+
+    def stop_edits(self) -> None:
+        """Stop every running edit runner. Called on shutdown: an edit cannot be resumed, so a
+        runner left behind would only hold the model's memory with nothing to report to."""
+        with self.lock:
+            running = [(job, self.processes.get(job["id"])) for job in self.jobs.values()
+                       if job.get("kind") == "edit" and job.get("status") == "running"]
+        for job, process in running:
+            pid = process.pid if process else job.get("pid")
+            if isinstance(pid, int):
+                _stop_group(pid, grace=2.0, process=process)
+            with self.lock:
+                job.update(status="failed", stage="Failed", finished_at=_now(),
+                           error="The server stopped during the edit.")
+        if running:
+            with self.lock:
+                self.save()
 
     def cancel(self, job_id: str) -> dict[str, Any]:
         with self.lock:
@@ -577,12 +962,26 @@ class JobManager:
             self.save()
         self.dispatch()
 
-    def _spawn(self, job: dict[str, Any], command: list[str], start_stage: str | None = None) -> int:
-        """Run one engine command for a job, recording its pid, and return its exit code."""
+    def _spawn(
+        self,
+        job: dict[str, Any],
+        command: list[str],
+        start_stage: str | None = None,
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        """Run one command for a job, recording its pid, and return its exit code.
+
+        Engine jobs run in the engine folder; image jobs pass their own cwd and env. With a
+        timeout, a run that goes past it is stopped (its whole process group) and RunnerTimeout
+        is raised.
+        """
         job_id = job["id"]
         with _log_path(job_id).open("ab") as log:
             process = subprocess.Popen(
-                command, cwd=ENGINE_ROOT, env=_engine_env(), stdout=log,
+                command, cwd=cwd or ENGINE_ROOT, env=env or _engine_env(), stdout=log,
                 stderr=subprocess.STDOUT, start_new_session=True,
             )
             with self.lock:
@@ -592,7 +991,11 @@ class JobManager:
                 if start_stage:
                     job["stage"] = start_stage
                 self.save()
-            return process.wait()
+            try:
+                return process.wait() if timeout is None else process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _stop_group(process.pid, process=process)
+                raise RunnerTimeout(timeout) from None
 
     def _execute(
         self,
@@ -663,6 +1066,7 @@ class JobManager:
             queue_position = next((index + 1 for index, item in enumerate(self.queued()) if item["id"] == job_id), None)
         return {
             "id": job_id,
+            "kind": job.get("kind", DEFAULT_JOB_KIND),
             "status": job.get("status"),
             "stage": stage,
             "created_at": job.get("created_at"),
@@ -681,12 +1085,39 @@ class JobManager:
             "queue_position": queue_position,
             "can_resume": job.get("status") in {"failed", "cancelled"} and
                           (directory / "checkpoints" / "shape_latent.npz").is_file(),
+            "candidates": _candidate_numbers(job) if job.get("kind") == "image" else None,
         }
 
     def list(self) -> list[dict[str, Any]]:
         with self.lock:
             values = list(self.jobs.values())
         return [self.public(job) for job in sorted(values, key=lambda item: item.get("created_at", ""), reverse=True)]
+
+
+def _version_record(number: int, settings: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
+    """The version JSON the UI shows, built from the runner's log."""
+    changed = run.get("status") == "changed"
+    return {
+        "number": number,
+        "instruction": settings["instruction"],
+        "pick": settings.get("pick"),
+        "status": "ready" if changed else "no_change",
+        "note": run.get("note", ""),
+        "tool_calls": [call for rnd in run.get("rounds", []) for call in rnd.get("calls", [])],
+        "texture": run.get("texture", "none"),
+        "untextured_area_pct": run.get("untextured_area_pct", 0.0),
+        "self_check": run.get("self_check", []),
+        "located": run.get("located", []),
+        "stop_reason": run.get("stop_reason"),
+        "size_mm_before": run.get("size_mm_before"),
+        "size_mm_after": run.get("size_mm_after"),
+        "vision": run.get("vision"),
+        "seconds": run.get("seconds"),
+        "generate_seconds": run.get("generate_seconds"),
+        "render_seconds": run.get("render_seconds"),
+        "peak_rss_gb": run.get("peak_rss_gb"),
+        "created_at": _now(),
+    }
 
 
 def _validate_box(box: tuple[float, float, float, float], image: dict[str, Any]) -> None:
@@ -724,6 +1155,154 @@ async def create_job(image: UploadFile = File(...), settings: str = Form("{}")) 
     return manager.create(content, metadata, parsed_settings)
 
 
+@app.post("/api/images")
+async def create_image_job(
+    prompt: str = Form(""),
+    count: int = Form(2),
+    size: int = Form(1024),
+    aspect: str = Form("3:4"),
+    seed: int | None = Form(None),
+    refs: list[UploadFile] = File(default=[]),
+) -> dict[str, Any]:
+    prompt = prompt.strip()
+    if not 1 <= len(prompt) <= PROMPT_MAX_CHARACTERS:
+        raise HTTPException(422, f"Write a prompt of 1 to {PROMPT_MAX_CHARACTERS} characters.")
+    if not 1 <= count <= IMAGE_MAX_COUNT:
+        raise HTTPException(422, f"Make between 1 and {IMAGE_MAX_COUNT} images.")
+    if size not in IMAGE_SIZES:
+        raise HTTPException(422, "Choose a size of 512, 768 or 1024.")
+    if aspect not in IMAGE_ASPECTS:
+        raise HTTPException(422, "Choose an aspect of 1:1, 3:4 or 2:3.")
+    if len(refs) > IMAGE_MAX_REFS:
+        raise HTTPException(422, f"Use at most {IMAGE_MAX_REFS} reference images.")
+    if seed is not None and seed < 0:
+        raise HTTPException(422, "The seed must be zero or more.")
+    reference_files: list[tuple[bytes, str]] = []
+    for upload in refs:
+        content, metadata = await validate_upload(upload)
+        reference_files.append((content, Path(metadata["filename"]).suffix.lower()))
+    return manager.create_image(prompt, reference_files, count, size, aspect, seed)
+
+
+def _image_candidate_path(job_id: str, index: int) -> Path:
+    job = manager.jobs.get(job_id)
+    if not job or job.get("kind") != "image":
+        raise HTTPException(404, "Image job not found.")
+    if not 1 <= index <= int((job.get("settings") or {}).get("count", 0)):
+        raise HTTPException(404, "No such candidate.")
+    path = JOBS_ROOT / job_id / "candidates" / f"c{index}.png"
+    if not path.is_file():
+        raise HTTPException(404, "This candidate has not been made yet.")
+    return path
+
+
+@app.get("/api/jobs/{job_id}/candidates/{index}")
+def get_candidate(job_id: str, index: int) -> FileResponse:
+    return FileResponse(_image_candidate_path(job_id, index), media_type="image/png")
+
+
+@app.post("/api/jobs/{job_id}/candidates/{index}/use")
+def use_candidate(job_id: str, index: int) -> dict[str, Any]:
+    """Start a normal Generate 3D job from one candidate, with the default settings."""
+    path = _image_candidate_path(job_id, index)
+    content = path.read_bytes()
+    with Image.open(BytesIO(content)) as image:
+        width, height, image_format = image.width, image.height, image.format
+    metadata = {
+        "filename": f"candidate-{index}.png", "width": width, "height": height,
+        "size_bytes": len(content), "format": image_format,
+    }
+    return manager.create(content, metadata, GenerationSettings())
+
+
+class EditPick(BaseModel):
+    centre: list[float] = Field(min_length=3, max_length=3)
+    radius: float = Field(gt=0, le=1)
+
+
+class EditRequest(BaseModel):
+    instruction: str = Field(min_length=1, max_length=MAX_INSTRUCTION_CHARACTERS)
+    pick: EditPick | None = None
+    vision: bool = True
+
+
+@app.post("/api/jobs/{job_id}/edits")
+def create_edit(job_id: str, request: EditRequest) -> dict[str, Any]:
+    _job_dir(job_id)
+    instruction = request.instruction.strip()
+    if not instruction:
+        raise HTTPException(422, "Write an instruction first.")
+    pick = None
+    if request.pick is not None:
+        if any(not 0 <= value <= 1 for value in request.pick.centre):
+            raise HTTPException(422, "The picked point must be normalised, between 0 and 1 on each axis.")
+        pick = {"centre": request.pick.centre, "radius": request.pick.radius}
+    return manager.create_edit(job_id, instruction, pick, request.vision)
+
+
+@app.get("/api/jobs/{job_id}/edits")
+def list_edits(job_id: str) -> dict[str, Any]:
+    directory = _job_dir(job_id)
+    with manager.lock:
+        pending = [
+            {"id": job["id"], "status": job["status"], "stage": job.get("stage"),
+             "version": job["settings"]["version"], "instruction": job["settings"]["instruction"]}
+            for job in manager.jobs.values()
+            if job.get("kind") == "edit" and job["settings"].get("parent") == job_id
+            and job.get("status") in ("queued", "running")
+        ]
+        accepted = manager.jobs.get(job_id, {}).get("accepted_version")
+    return {"versions": edit_store.list_versions(directory), "pending": pending, "accepted": accepted}
+
+
+@app.get("/api/jobs/{job_id}/edits/{number}/model")
+def get_edit_model(job_id: str, number: int) -> FileResponse:
+    path = edit_store.version_glb(_job_dir(job_id), number)
+    if not path.is_file():
+        raise HTTPException(404, "This version has no model.")
+    return FileResponse(path, media_type="model/gltf-binary")
+
+
+@app.get("/api/jobs/{job_id}/edits/{number}/views/{name}")
+def get_edit_view(job_id: str, number: int, name: str) -> FileResponse:
+    path = edit_store.view_file(_job_dir(job_id), number, name)
+    if path is None:
+        raise HTTPException(404, "That view was not saved for this version.")
+    return FileResponse(path, media_type="image/png" if path.suffix == ".png" else "application/json")
+
+
+@app.post("/api/jobs/{job_id}/edits/{number}/accept")
+def accept_edit(job_id: str, number: int) -> dict[str, Any]:
+    directory = _job_dir(job_id)
+    job = manager.jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "Generation not found.")
+    with manager.lock:
+        if job.get("status") == "running" or manager.edit_running(job_id):
+            raise HTTPException(409, "Wait for the running job to finish before accepting an edit.")
+        if edit_store.read_version(directory, number) is None:
+            raise HTTPException(404, "No such version.")
+        if not edit_store.version_glb(directory, number).is_file():
+            raise HTTPException(409, "This version has no model to accept.")
+        edit_store.accept_version(directory, number)
+        job["accepted_version"] = number
+        manager.save()
+        return manager.public(job)
+
+
+@app.delete("/api/jobs/{job_id}/edits/{number}")
+def discard_edit(job_id: str, number: int) -> dict[str, Any]:
+    directory = _job_dir(job_id)
+    with manager.lock:
+        if any(job.get("kind") == "edit" and job["settings"].get("parent") == job_id
+               and job["settings"].get("version") == number and job.get("status") == "running"
+               for job in manager.jobs.values()):
+            raise HTTPException(409, "This version is being made; discard it when the edit finishes.")
+    if not edit_store.delete_version(directory, number):
+        raise HTTPException(404, "No such version.")
+    return {"deleted": number}
+
+
 class QueueOrder(BaseModel):
     order: list[str]
 
@@ -741,6 +1320,11 @@ def reorder_queue(request: QueueOrder) -> list[dict[str, Any]]:
 @app.on_event("startup")
 def start_queue() -> None:
     threading.Thread(target=manager.queue_loop, daemon=True).start()
+
+
+@app.on_event("shutdown")
+def stop_edit_runners() -> None:
+    manager.stop_edits()
 
 
 @app.get("/api/jobs")
@@ -785,7 +1369,7 @@ async def save_model(job_id: str, request: Request) -> dict[str, Any]:
     job = manager.jobs.get(job_id)
     if not job:
         raise HTTPException(404, "Generation not found.")
-    if job.get("status") == "running":
+    if job.get("status") == "running" or manager.edit_running(job_id):
         raise HTTPException(409, "Wait for the running job to finish before saving.")
     model_path = directory / "model.glb"
     if not model_path.is_file():
@@ -1052,7 +1636,7 @@ async def validate_upload(upload: UploadFile) -> tuple[bytes, dict[str, Any]]:
 
 @app.get("/api/status")
 def status() -> dict[str, Any]:
-    return inspect_setup()
+    return {**inspect_setup(), "image": inspect_image_setup()}
 
 
 @app.post("/api/validate-image")
@@ -1077,11 +1661,16 @@ def _save_setup_state(state: dict[str, Any]) -> None:
     os.replace(temp, SETUP_STATE_PATH)
 
 
-def _setup_worker(kind: Literal["runtime", "download"]) -> None:
+SETUP_SCRIPTS = {
+    "runtime": "setup_runtime.sh",
+    "download": "download_models.sh",
+    "image": "setup_image_model.sh",
+}
+
+
+def _setup_worker(kind: Literal["runtime", "download", "image"]) -> None:
     global SETUP_PROCESS
-    script = PROJECT_ROOT / "scripts" / (
-        "setup_runtime.sh" if kind == "runtime" else "download_models.sh"
-    )
+    script = PROJECT_ROOT / "scripts" / SETUP_SCRIPTS[kind]
     env = os.environ.copy()
     if env.get("HFTOKEN") and not env.get("HF_TOKEN"):
         env["HF_TOKEN"] = env["HFTOKEN"]
@@ -1100,7 +1689,9 @@ def _setup_worker(kind: Literal["runtime", "download"]) -> None:
         with SETUP_LOCK:
             SETUP_PROCESS = None
             state = _setup_state()
-            if return_code == 0 and kind == "runtime":
+            if return_code == 0 and kind == "image":
+                message = "Image model ready."
+            elif return_code == 0 and kind == "runtime":
                 message = "Pixal3D runtime installed."
             elif return_code == 0:
                 message = "Download task finished. Check model status; DINOv3 may still require approval."
@@ -1121,7 +1712,7 @@ def _setup_worker(kind: Literal["runtime", "download"]) -> None:
             })
 
 
-def _start_setup(kind: Literal["runtime", "download"]) -> dict[str, Any]:
+def _start_setup(kind: Literal["runtime", "download", "image"]) -> dict[str, Any]:
     with SETUP_LOCK:
         current = _setup_state()
         process = SETUP_PROCESS
@@ -1143,6 +1734,11 @@ def setup_progress() -> dict[str, Any]:
 @app.post("/api/setup/runtime")
 def install_runtime() -> dict[str, Any]:
     return _start_setup("runtime")
+
+
+@app.post("/api/setup/image")
+def install_image_model() -> dict[str, Any]:
+    return _start_setup("image")
 
 
 @app.post("/api/setup/download")
