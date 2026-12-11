@@ -607,18 +607,18 @@ function App() {
             <div className="input-rail">
               <div className="input-mode" role="group" aria-label="Input">
                 <button
-                  aria-pressed={inputMode === 'photo'}
-                  className={inputMode === 'photo' ? 'selected' : ''}
-                  onClick={() => setInputMode('photo')}
-                >
-                  Photo → 3D
-                </button>
-                <button
                   aria-pressed={inputMode === 'image'}
                   className={inputMode === 'image' ? 'selected' : ''}
                   onClick={() => setInputMode('image')}
                 >
                   Make image
+                </button>
+                <button
+                  aria-pressed={inputMode === 'photo'}
+                  className={inputMode === 'photo' ? 'selected' : ''}
+                  onClick={() => setInputMode('photo')}
+                >
+                  Photo → 3D
                 </button>
               </div>
               {inputMode === 'image' ? (
