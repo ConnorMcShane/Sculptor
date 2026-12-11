@@ -33,6 +33,10 @@ type ModelViewerProps = {
   light: StudioLight
   view: CameraView
   onStats: (stats: ModelStats) => void
+  /** Click the model to pick a point. Reports the point in normalised bounding-box coordinates. */
+  onPick?: ((centre: [number, number, number]) => void) | null
+  /** The picked point, normalised, drawn as a small marker. */
+  pick?: [number, number, number] | null
 }
 
 const lightColors: Record<StudioLight, string> = {
@@ -56,6 +60,8 @@ function LoadedModel({
   light,
   view,
   onStats,
+  onPick = null,
+  pick = null,
 }: Omit<ModelViewerProps, 'background'>) {
   const { scene } = useGLTF(url)
   const controls = useRef<OrbitControlsImpl | null>(null)
@@ -137,14 +143,49 @@ function LoadedModel({
       <gridHelper args={[5, 25, '#42484a', '#303638']} position={[0, -0.001, 0]} />
       <Bounds fit clip margin={1.35}>
         <Center top>
-          <primitive object={object} />
+          <primitive
+            object={object}
+            onClick={onPick ? (event: { stopPropagation: () => void; point: THREE.Vector3 }) => {
+              event.stopPropagation()
+              const box = new THREE.Box3().setFromObject(object)
+              const size = box.getSize(new THREE.Vector3())
+              const p = event.point
+              const centre: [number, number, number] = [
+                size.x > 0 ? (p.x - box.min.x) / size.x : 0.5,
+                size.y > 0 ? (p.y - box.min.y) / size.y : 0.5,
+                size.z > 0 ? (p.z - box.min.z) / size.z : 0.5,
+              ]
+              onPick(centre.map((value) => Math.min(1, Math.max(0, value))) as [number, number, number])
+            } : undefined}
+          />
         </Center>
+        {pick && <PickMarker object={object} pick={pick} />}
       </Bounds>
       <OrbitControls ref={controls} makeDefault enableDamping enablePan zoomToCursor minDistance={0.05} maxDistance={9} />
       {sculpt?.enabled && (
         <SculptController session={sculpt.session} settings={sculpt.settings} onResizeSteps={sculpt.onResizeSteps} />
       )}
     </>
+  )
+}
+
+/** A small sphere at a normalised point on the model. Drawn in the model's own frame. */
+function PickMarker({ object, pick }: { object: THREE.Object3D; pick: [number, number, number] }) {
+  const position = useMemo(() => {
+    object.updateMatrixWorld(true)
+    const box = new THREE.Box3().setFromObject(object)
+    const size = box.getSize(new THREE.Vector3())
+    return [
+      box.min.x + pick[0] * size.x,
+      box.min.y + pick[1] * size.y,
+      box.min.z + pick[2] * size.z,
+    ] as [number, number, number]
+  }, [object, pick])
+  return (
+    <mesh position={position}>
+      <sphereGeometry args={[0.012, 16, 12]} />
+      <meshBasicMaterial color="#ff5a3c" depthTest={false} />
+    </mesh>
   )
 }
 

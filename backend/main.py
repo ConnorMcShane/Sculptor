@@ -25,6 +25,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from PIL import Image, UnidentifiedImageError
 
+from backend import edits as edit_store
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_ROOT = Path(os.environ.get(
     "PIXAL3D_STUDIO_HOME",
@@ -165,7 +167,12 @@ def _job_dir(job_id: str) -> Path:
     return path
 
 
-JOB_KINDS = ("shape", "image")  # Step 6 adds "edit".
+JOB_KINDS = ("shape", "image", "edit")
+# The LLM runner (mlx-vlm and the renderer) lives in .llm-venv. SCULPTOR_LLM_PYTHON overrides it,
+# which the tests use with a fake runner.
+LLM_PYTHON = Path(os.environ.get("SCULPTOR_LLM_PYTHON", PROJECT_ROOT / ".llm-venv" / "bin" / "python"))
+BACKEND_DIR = Path(__file__).resolve().parent
+MAX_INSTRUCTION_CHARACTERS = 1000
 DEFAULT_JOB_KIND = "shape"
 # Local image making (FLUX.2 klein 4B, 4-bit). SCULPTOR_MFLUX_BIN names the folder
 # that holds the mflux-generate-flux2 and -edit commands; tests point it at fakes.
@@ -246,7 +253,7 @@ def _process_matches(job: dict[str, Any]) -> bool:
         return False
     is_pixal_command = any(name in command for name in (
         "generate_pixal3d.py", "resume_pixal3d.py", "sculptor_ext.detail_input",
-        "mflux-generate-flux2",
+        "mflux-generate-flux2", "agent.run_edit",
     ))
     return is_pixal_command and job["id"] in command
 
@@ -301,7 +308,7 @@ class JobManager:
         self.jobs = _read_registry(self.registry_path)
         # Runner per job kind. Each takes (job_id, input_path) and runs the job to the end.
         self.runners: dict[str, Callable[[str, Path | None], None]] = {
-            "shape": self._run, "image": self._run_images,
+            "shape": self._run, "image": self._run_images, "edit": self._run_edit,
         }
         self.recover()
 
@@ -509,6 +516,127 @@ class JobManager:
                 job.update(status="failed", stage="Failed", finished_at=_now(),
                            error=f"Could not start the image model: {failure}")
                 self.save()
+        self.dispatch()
+
+    def _pending_edit_numbers(self, parent_id: str) -> list[int]:
+        with self.lock:
+            return [
+                job["settings"]["version"] for job in self.jobs.values()
+                if job.get("kind") == "edit" and job.get("settings", {}).get("parent") == parent_id
+                and job.get("status") in ("queued", "running")
+            ]
+
+    def edit_running(self, parent_id: str) -> bool:
+        with self.lock:
+            return any(
+                job.get("kind") == "edit" and job.get("status") == "running"
+                and job.get("settings", {}).get("parent") == parent_id
+                for job in self.jobs.values()
+            )
+
+    def create_edit(self, parent_id: str, instruction: str, pick: dict[str, Any] | None,
+                    vision: bool) -> dict[str, Any]:
+        """Queue an edit of a finished model. Its version number is reserved now."""
+        with self.lock:
+            parent = self.jobs.get(parent_id)
+            if not parent:
+                raise HTTPException(404, "Generation not found.")
+            if parent.get("kind", DEFAULT_JOB_KIND) != "shape":
+                raise HTTPException(409, "Edits apply to 3D models, not to images.")
+            if parent.get("status") != "completed" or not (JOBS_ROOT / parent_id / "model.glb").is_file():
+                raise HTTPException(409, "Edits need a finished model. This one is not complete.")
+            parent_dir = JOBS_ROOT / parent_id
+            number = edit_store.next_number(parent_dir, self._pending_edit_numbers(parent_id))
+            job_id = str(uuid.uuid4())
+            job_dir = JOBS_ROOT / job_id
+            job_dir.mkdir(parents=True)
+            (job_dir / "instruction.txt").write_text(instruction)
+            settings = {
+                "instruction": instruction, "pick": pick, "vision": vision,
+                "parent": parent_id, "version": number,
+            }
+            job = {
+                "id": job_id, "kind": "edit", "status": "queued", "stage": "Queued",
+                "created_at": _now(), "started_at": None, "finished_at": None,
+                "duration_seconds": None, "pid": None,
+                "original_name": f"Edit: {instruction[:40]}", "image": None,
+                "settings": settings, "error": None,
+            }
+            ranks = [item.get("queue_rank", 0) for item in self.queued()]
+            job["queue_rank"] = max(ranks) + 1 if ranks else 0
+            self.jobs[job_id] = job
+            self.save()
+        self.dispatch()
+        return self.public(job)
+
+    def _edit_command(self, job: dict[str, Any], source: Path) -> list[str]:
+        settings = job["settings"]
+        job_dir = JOBS_ROOT / job["id"]
+        parent_dir = JOBS_ROOT / settings["parent"]
+        pick = json.dumps(settings["pick"]) if settings.get("pick") else "none"
+        return [
+            str(LLM_PYTHON), "-m", "agent.run_edit",
+            "--source", str(source),
+            "--instruction-file", str(job_dir / "instruction.txt"),
+            "--pick", pick,
+            "--out", str(job_dir / "out.glb"),
+            "--log", str(job_dir / "run.json"),
+            "--vision", "on" if settings.get("vision", True) else "off",
+            "--sheets", str(edit_store.views_dir(parent_dir, settings["version"])),
+        ]
+
+    def _run_edit(self, job_id: str, _input_path: Path | None) -> None:
+        job = self.jobs[job_id]
+        settings = job["settings"]
+        parent_dir = JOBS_ROOT / settings["parent"]
+        number = settings["version"]
+        job_dir = JOBS_ROOT / job_id
+        error: str | None = None
+        record: dict[str, Any] | None = None
+        try:
+            source = edit_store.source_for(parent_dir, number, parent_dir / "model.glb")
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(BACKEND_DIR) + os.pathsep + env.get("PYTHONPATH", "")
+            env["PYTHONUNBUFFERED"] = "1"
+            command = self._edit_command(job, source)
+            return_code = self._spawn(job, command, start_stage="Reading the model",
+                                      cwd=BACKEND_DIR, env=env)
+            with self.lock:
+                self.processes.pop(job_id, None)
+            run_path = job_dir / "run.json"
+            if job.get("status") == "cancelled":
+                pass  # Nothing is written: the number is free again.
+            elif return_code != 0 or not run_path.is_file():
+                lines = _tail(_log_path(job_id))
+                detail = next((line.strip() for line in reversed(lines) if line.strip()),
+                              "No diagnostic output was captured.")
+                error = _actionable_error(detail, lines)
+            else:
+                run = json.loads(run_path.read_text())
+                record = _version_record(number, settings, run)
+                if run.get("status") == "changed" and (job_dir / "out.glb").is_file():
+                    edit_store.write_version(parent_dir, number, record, job_dir / "out.glb")
+                else:
+                    edit_store.write_version(parent_dir, number, record, None)
+        except Exception as failure:
+            error = f"Could not run the edit: {failure}"
+        with self.lock:
+            self.processes.pop(job_id, None)
+            self.starting.discard(job_id)
+            job["finished_at"] = _now()
+            job["duration_seconds"] = round(time.time() - job["started_at"], 1)
+            if job.get("status") == "cancelled":
+                job["stage"] = "Cancelled"
+            elif error is not None:
+                edit_store.write_version(parent_dir, number, {
+                    "number": number, "instruction": settings["instruction"], "pick": settings.get("pick"),
+                    "status": "failed", "error": error, "tool_calls": [], "note": "",
+                    "created_at": _now(), "self_check": [],
+                }, None)
+                job.update(status="failed", stage="Failed", error=error)
+            else:
+                job.update(status="completed", stage="Complete", error=None)
+            self.save()
         self.dispatch()
 
     def queued(self) -> list[dict[str, Any]]:
@@ -901,6 +1029,30 @@ class JobManager:
         return [self.public(job) for job in sorted(values, key=lambda item: item.get("created_at", ""), reverse=True)]
 
 
+def _version_record(number: int, settings: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
+    """The version JSON the UI shows, built from the runner's log."""
+    changed = run.get("status") == "changed"
+    return {
+        "number": number,
+        "instruction": settings["instruction"],
+        "pick": settings.get("pick"),
+        "status": "ready" if changed else "no_change",
+        "note": run.get("note", ""),
+        "tool_calls": [call for rnd in run.get("rounds", []) for call in rnd.get("calls", [])],
+        "texture": run.get("texture", "none"),
+        "untextured_area_pct": run.get("untextured_area_pct", 0.0),
+        "self_check": run.get("self_check", []),
+        "located": run.get("located", []),
+        "stop_reason": run.get("stop_reason"),
+        "size_mm_before": run.get("size_mm_before"),
+        "size_mm_after": run.get("size_mm_after"),
+        "vision": run.get("vision"),
+        "seconds": run.get("seconds"),
+        "peak_rss_gb": run.get("peak_rss_gb"),
+        "created_at": _now(),
+    }
+
+
 def _validate_box(box: tuple[float, float, float, float], image: dict[str, Any]) -> None:
     x0, y0, x1, y1 = box
     width, height = image.get("width"), image.get("height")
@@ -996,6 +1148,94 @@ def use_candidate(job_id: str, index: int) -> dict[str, Any]:
     return manager.create(content, metadata, GenerationSettings())
 
 
+class EditPick(BaseModel):
+    centre: list[float] = Field(min_length=3, max_length=3)
+    radius: float = Field(gt=0, le=1)
+
+
+class EditRequest(BaseModel):
+    instruction: str = Field(min_length=1, max_length=MAX_INSTRUCTION_CHARACTERS)
+    pick: EditPick | None = None
+    vision: bool = True
+
+
+@app.post("/api/jobs/{job_id}/edits")
+def create_edit(job_id: str, request: EditRequest) -> dict[str, Any]:
+    _job_dir(job_id)
+    instruction = request.instruction.strip()
+    if not instruction:
+        raise HTTPException(422, "Write an instruction first.")
+    pick = None
+    if request.pick is not None:
+        if any(not 0 <= value <= 1 for value in request.pick.centre):
+            raise HTTPException(422, "The picked point must be normalised, between 0 and 1 on each axis.")
+        pick = {"centre": request.pick.centre, "radius": request.pick.radius}
+    return manager.create_edit(job_id, instruction, pick, request.vision)
+
+
+@app.get("/api/jobs/{job_id}/edits")
+def list_edits(job_id: str) -> dict[str, Any]:
+    directory = _job_dir(job_id)
+    with manager.lock:
+        pending = [
+            {"id": job["id"], "status": job["status"], "stage": job.get("stage"),
+             "version": job["settings"]["version"], "instruction": job["settings"]["instruction"]}
+            for job in manager.jobs.values()
+            if job.get("kind") == "edit" and job["settings"].get("parent") == job_id
+            and job.get("status") in ("queued", "running")
+        ]
+        accepted = manager.jobs.get(job_id, {}).get("accepted_version")
+    return {"versions": edit_store.list_versions(directory), "pending": pending, "accepted": accepted}
+
+
+@app.get("/api/jobs/{job_id}/edits/{number}/model")
+def get_edit_model(job_id: str, number: int) -> FileResponse:
+    path = edit_store.version_glb(_job_dir(job_id), number)
+    if not path.is_file():
+        raise HTTPException(404, "This version has no model.")
+    return FileResponse(path, media_type="model/gltf-binary")
+
+
+@app.get("/api/jobs/{job_id}/edits/{number}/views/{name}")
+def get_edit_view(job_id: str, number: int, name: str) -> FileResponse:
+    path = edit_store.view_file(_job_dir(job_id), number, name)
+    if path is None:
+        raise HTTPException(404, "That view was not saved for this version.")
+    return FileResponse(path, media_type="image/png" if path.suffix == ".png" else "application/json")
+
+
+@app.post("/api/jobs/{job_id}/edits/{number}/accept")
+def accept_edit(job_id: str, number: int) -> dict[str, Any]:
+    directory = _job_dir(job_id)
+    job = manager.jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "Generation not found.")
+    with manager.lock:
+        if job.get("status") == "running" or manager.edit_running(job_id):
+            raise HTTPException(409, "Wait for the running job to finish before accepting an edit.")
+        if edit_store.read_version(directory, number) is None:
+            raise HTTPException(404, "No such version.")
+        if not edit_store.version_glb(directory, number).is_file():
+            raise HTTPException(409, "This version has no model to accept.")
+        edit_store.accept_version(directory, number)
+        job["accepted_version"] = number
+        manager.save()
+        return manager.public(job)
+
+
+@app.delete("/api/jobs/{job_id}/edits/{number}")
+def discard_edit(job_id: str, number: int) -> dict[str, Any]:
+    directory = _job_dir(job_id)
+    with manager.lock:
+        if any(job.get("kind") == "edit" and job["settings"].get("parent") == job_id
+               and job["settings"].get("version") == number and job.get("status") == "running"
+               for job in manager.jobs.values()):
+            raise HTTPException(409, "This version is being made; discard it when the edit finishes.")
+    if not edit_store.delete_version(directory, number):
+        raise HTTPException(404, "No such version.")
+    return {"deleted": number}
+
+
 class QueueOrder(BaseModel):
     order: list[str]
 
@@ -1057,7 +1297,7 @@ async def save_model(job_id: str, request: Request) -> dict[str, Any]:
     job = manager.jobs.get(job_id)
     if not job:
         raise HTTPException(404, "Generation not found.")
-    if job.get("status") == "running":
+    if job.get("status") == "running" or manager.edit_running(job_id):
         raise HTTPException(409, "Wait for the running job to finish before saving.")
     model_path = directory / "model.glb"
     if not model_path.is_file():

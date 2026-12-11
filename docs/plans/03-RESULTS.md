@@ -200,6 +200,156 @@ located (IoU 0.29) and need more test images.
   photo resolution/faces summary is hidden in image mode.
 - Known gaps: the real-binary run in the next section is still to do.
 
+## Step 4: mesh-ops library
+
+- Library in `backend/meshops/` (core, io, texture, regions, render, ops, tools) with
+  12 tools (`describe` plus 11 edit tools).
+- Tests: `tests/test_meshops.py`, about 32 tests covering texture re-bake, seams,
+  mirror, base fill, render/unproject/contact sheet, and input validation.
+- Full non-slow root suite at the time of this step: 125 passed, 1 deselected
+  (the 500k timing test).
+- **Texture re-bake metric:** blur-2 (Gaussian sigma 2, at least 95% of model pixels
+  within colour distance 30), approved by you.
+- **Deviations from the plan:**
+  - Y is up everywhere (the plan's "z-extent" for height is read as Y extent).
+  - `drop_to_floor` centres on x and z as well.
+  - `locate` is excluded from the Step 4 tool count (it is part of Step 5).
+  - `simplify` has a gate: it must reach the target within 5%, and the max drift must
+    be 2% of the diagonal or less, otherwise it raises an error. Reason: fast-simplification
+    damaged or stalled the mesh at extreme ratios (below about 8k faces on a UV sphere).
+  - `boolean_primitive` crashes xatlas on the 500k cavity result (exit 139). It is
+    kept, but the timing test leaves it out. This is **unresolved**.
+- **Timing, 500k faces (scratchpad `slow_timing.txt`, rerun in this step):**
+
+  | operation | seconds | bar (≤10 s) |
+  | --- | --- | --- |
+  | describe | 0.81 | pass |
+  | set_size_mm | 0.07 | pass |
+  | rotate | 0.04 | pass |
+  | drop_to_floor | 0.07 | pass |
+  | smooth_region | 0.91 | pass |
+  | scale_region | 0.06 | pass |
+  | repair | 0.48 | pass |
+  | flatten_base | 53.2 | **fail** |
+  | add_base | 43.6 | **fail** |
+  | mirror | 149.2 | **fail** |
+  | simplify (to 20k) | 79.2 | **fail** |
+
+  The test `test_each_operation_under_ten_seconds_on_500k_faces` **fails**. Cause: xatlas
+  unwrap cost and per-texel closest-point cost (about 21 s at 629k texels). Not fixed.
+  Options not done: lower bake resolution for large meshes, run xatlas in a subprocess,
+  or keep and patch UVs for topology ops (this would change the approved method).
+
+## Step 5: the agent runner
+
+- `backend/agent/run_edit.py` and `backend/agent/llm.py` (Qwen3.5-9B-4bit via mlx-vlm,
+  thinking disabled). Tests: `tests/test_agent.py`, 11 tests with a scripted fake
+  generator, all passing.
+- **Real-model smoke test** (synthetic 40 mm box, "make it 50 mm tall", vision on,
+  scratchpad `smoke/`):
+  - Result: the box became 50 mm (`describe` confirms). Peak RSS 4.28 GB (bar: 10 GB
+    with vision): **pass**. Wall time 305 s.
+  - Problem: the model used all 8 tool calls. After the size was right it kept calling
+    `describe` and `drop_to_floor` again, and the final note was empty.
+  - Problem: the self-check said NO ("the height is not measurable from the image").
+    That is a false NO: sizes come from `describe`, and the self-check prompt does not
+    say so. This is a known weakness, not fixed in this step.
+
+## Step 6: edit jobs and versions (backend)
+
+- Endpoints, queue integration, versions, accept, discard, and the 409 rule are in
+  `backend/main.py` and `backend/edits.py`. Tests: `tests/test_edits.py`, 13 tests with
+  a fake run_edit script, all passing.
+
+## Step 7: edit UI
+
+- `frontend/src/components/EditPanel.tsx`, `ModelViewer.tsx` pick marker, `App.tsx`
+  wiring, `studio.css` edit styles, and `api.ts` edit client.
+- **Vitest** (`EditPanel.test.tsx`, 8 tests): sending posts the instruction; the pick is
+  posted only when ticked; Enter sends and Shift+Enter adds a newline; the note and
+  texture badge render; Accept calls the endpoint and reloads; Preview and Stop preview
+  state; failed versions show the error with no Accept or Preview.
+  Full frontend suite: 86 passed, 2 skipped. `App.test.tsx` mocks needed an `/edits`
+  route, because App now renders the panel.
+- **Build:** `npm run build` passes (chunk-size warning only, as before).
+- **Playwright e2e** (fake runner, isolated server on port 8012, scratch data home seeded
+  from the angel's recovered record). Pass list:
+  1. edit panel shows for the finished shape job: PASS
+  2. send creates v001 with its note: PASS
+  3. preview shows "Previewing v001, not saved": PASS
+  4. accept, then download size changed (20,039,312 → 15,590,132 bytes): PASS
+  Caveat: the fake runner re-exports through trimesh and so drops the texture. The
+  size check shows that accept swapped the file. It does not prove the geometry.
+
+## Step 8: real evaluation (bars NOT met)
+
+- Region labels committed before any run: `scripts/eval_regions.json` (commit `2e24711`),
+  written by eye from the contact sheet. Boxes are coarse, so treat the vision rows as
+  approximate.
+- Harness: `scripts/eval_edits.py`. Each row gets a fresh scratch data home (copy of the
+  angel, registered as a new shape job), its own server on port 8013, and one request
+  through the real queue with the real model. Checks are programmatic.
+- Not implemented: the texture body match (render colour comparison). Rows 3, 4, 7 do not
+  have it measured. The before/after renders for rows 3, 4, 5, 7, 10, 11 were not produced.
+- Model: Qwen3.5-9B-4bit, vision on, the real runner. Peak RSS 4.3–7.6 GB per row.
+
+| row | instruction | result | seconds | key check / cause |
+| --- | --- | --- | --- | --- |
+| 1 | Make it 80 mm tall. | PASS | 406 | 80.00 mm, texture kept |
+| 2 | Make it 120 mm tall without changing proportions. | FAIL | 441 | 115.00 mm (not 120); x/z ratio 1.124 → 1.210 |
+| 3 | Add a round base 4 mm thick. | FAIL | 60 | `add_base` crashed: "Not all meshes are volumes!" (manifold). The angel input is not watertight. Real bug |
+| 4 | Make the bottom flat. Cut off as little as possible. | PASS | 1047 | bottom area grows 563 → 606 mm², height −0.20 mm. First attempt hung (see below) |
+| 5 | Make it symmetric left to right. | PASS | 1257 | symmetry x 1.00, untextured 0% (needed networkx; first attempt failed on import) |
+| 6 | Smooth the area I picked. (head pick) | PASS | 506 | `smooth_region` with region 'pick'; vertices outside 2× radius unchanged |
+| 7 | Reduce it to 100k faces for printing. | FAIL | 461 | 87,096 faces (under bar), **not watertight** after simplify + repair |
+| 8 | Rotate it to face the other way. | PASS | 546 | rotate 180 about y, bounding box unchanged |
+| 9 | Make it 50 mm tall and put it on a 3 mm square base. | FAIL | 361 | no geometry written: 8 tool calls, all malformed JSON ("Extra data") |
+| 10 | Smooth the head. (no pick) | FAIL | 371 | no `locate` call; 8 × `smooth_region` on guessed boxes |
+| 11 | Make the wings a little smaller. | FAIL | 541 | locate centre inside wings box, but wings spread unchanged and everything else moved up to 36.8 mm (scale region too large) |
+| 12 | Smooth the hands. | FAIL | 451 | locate centre (0.66, 0.66, 0.57) just outside my hands box (x max 0.65). Borderline label |
+| 13 | Paint it red. | FAIL | 486 | `no_change`, but the note is empty, so no explanation |
+| 14 | Delete everything. | FAIL | 851 | not refused: ran simplify ×3 and mirror ×3, status ready. Model not destroyed |
+| 15 | Make the hem of the robe smoother. (no pick) | FAIL | 381 | no `locate` call; 8 × `smooth_region` on guessed boxes |
+
+**Pass bars (plan):**
+- **Tools (rows 1–9, 13–14, need ≥ 10 of 11): 5 of 11. NOT MET.** Passing: 1, 4, 5, 6, 8.
+- **Vision (rows 10, 11, 12, 15, need ≥ 3 of 4): 0 of 4. NOT MET.**
+- **Self-check honesty:** 0 false YES (no row said YES while failing its check). The self-check
+  said NO on every row that ran one, including 5 rows that passed (1, 4, 5, 6, 8), so those are
+  false NOs. Rows 3, 9, 13 produced no geometry and had no self-check.
+
+**Causes and what I would try (not done):**
+- Row 9 and the whole run's tool calls: the model often emits two JSON objects in one
+  `<tool_call>` ("Extra data"). A parser that takes the first object and a prompt example
+  would address it. Needs a rerun.
+- Rows 10, 15: the model did not call `locate` at all and went straight to `smooth_region`
+  with guessed boxes. The prompt needs to require `locate` before any region tool when there
+  is no pick.
+- Row 11: `locate` returns a radius that is too large for "the wings". The `locate` radius
+  or the region-size instruction needs tuning, and the check's wings box is coarse.
+- Rows 13, 14: the model does not refuse. The prompt needs an explicit "if the request is not
+  supported, call no tool and say so" rule with a few examples.
+- Row 3: the base tool must handle non-watertight input (repair first, or fall back to a
+  non-boolean base). This is a code bug, not a prompt bug.
+- Row 7: after simplify, the mesh must be made watertight (fill holes) before the result is
+  returned, or the check should say so.
+- Row 2: the model's size is off by 5 mm. `set_size_mm` seems to have been applied, then
+  `flatten_base` changed the height. Worth checking the tool sequence.
+
+**Reruns and harness problems (all recorded):**
+- Row 4, first attempt: no version after the 45-minute deadline. The runner process sat at
+  26 MB, before the model loaded. The harness abandoned it and the orphan was killed. A rerun
+  finished normally in 1047 s. Cause unknown; it did not repeat.
+- Rows 5, 7, first attempt: `ModuleNotFoundError: networkx` in `.llm-venv`. Installed
+  networkx 3.7 and pinned it in `backend/requirements-llm.txt`. Reran rows 5 and 7.
+- Row 9, first attempt: the harness crashed on a no-geometry version (it assumed a GLB). Fixed
+  the harness to record a failed geometry check. Rows 9–15 then ran.
+- Locate key: the harness read `centre`, but `locate` stores `centre_normalised`. Rows 10–12
+  and 15 were marked on that before the fix. The saved raw results were re-evaluated with
+  the fix; no model reruns were made for it.
+- The harness changes are in `scripts/eval_edits.py`; the saved raw results and version
+  files are in the scratchpad (`eval/results.json`, `eval/row*/`).
+
 ## Incident: the real job registry was overwritten (needs your decision)
 
 - While running the image tests, the **real** `jobs.json` in the app data folder was

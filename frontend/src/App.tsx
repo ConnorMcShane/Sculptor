@@ -25,9 +25,10 @@ import {
   Sun,
 } from 'lucide-react'
 import { api } from './api'
-import type { GenerationJob, GenerationSettings, ImageRequest, MeshDiagnostics, SetupProgress, SetupStatus } from './api'
+import type { EditPick, GenerationJob, GenerationSettings, ImageRequest, MeshDiagnostics, SetupProgress, SetupStatus } from './api'
 import { ImageCandidates } from './components/ImageCandidates'
 import { MakeImagePanel } from './components/MakeImagePanel'
+import { EditPanel, PICK_RADIUS, editPreviewLabel } from './components/EditPanel'
 import { ImageCropper } from './ImageCropper'
 import { SculptToolbar } from './components/SculptToolbar'
 import { JobQueue } from './components/JobQueue'
@@ -93,6 +94,14 @@ function App() {
   const [page, setPage] = useState<Page>('studio')
   // Left rail: photo to 3D (the existing flow) or making images locally.
   const [inputMode, setInputMode] = useState<'photo' | 'image'>('photo')
+  // The point picked on the model for an edit, and the version shown instead of the model.
+  const [editPick, setEditPick] = useState<EditPick | null>(null)
+  const [preview, setPreview] = useState<{ jobId: string; number: number } | null>(null)
+  const previewing = preview && preview.jobId === selectedId ? preview.number : null
+  useEffect(() => {
+    setEditPick(null)
+    setPreview(null)
+  }, [selectedId])
   // The image job just submitted: when it finishes, its candidates open in the viewport.
   const [watchedImageId, setWatchedImageId] = useState<string | null>(null)
   const [settings, setSettings] = useState<GenerationSettings>(defaultSettings)
@@ -675,6 +684,19 @@ function App() {
                 onRemove={removeFromQueue}
                 onReorder={reorderQueue}
               />
+              {inputMode === 'photo' && selectedJob?.kind !== 'image' && selectedJob?.status === 'completed' &&
+                selectedJob.has_model && (
+                <EditPanel
+                  job={selectedJob}
+                  pick={editPick}
+                  onPickChange={setEditPick}
+                  previewing={previewing}
+                  onPreview={(number) => setPreview(number === null ? null : { jobId: selectedJob.id, number })}
+                  onChanged={() => {
+                    api.jobs().then(setJobs).catch(() => undefined)
+                  }}
+                />
+              )}
               {inputMode === 'photo' && (
               <div className="generation-summary">
                 <div>
@@ -694,6 +716,9 @@ function App() {
                 <div className="stage-title">
                   <span className="stage-kicker">VIEWPORT</span>
                   <b>{selectedJob?.original_name ?? 'Untitled object'}</b>
+                  {previewing !== null && (
+                    <span className="preview-label" role="status">{editPreviewLabel(previewing)}</span>
+                  )}
                 </div>
                 {selectedJob?.has_model && (
                   <div className="viewer-tools">
@@ -792,10 +817,12 @@ function App() {
                   >
                     <ModelViewer
                       key={selectedJob.id}
-                      url={`/api/jobs/${selectedJob.id}/download?v=${selectedJob.model_version}`}
+                      url={previewing !== null
+                        ? `${api.editModelUrl(selectedJob.id, previewing)}?v=${previewing}`
+                        : `/api/jobs/${selectedJob.id}/download?v=${selectedJob.model_version}`}
                       wireframe={wireframe}
                       showTexture={showTexture}
-                      sculpt={sculptSession ? {
+                      sculpt={sculptSession && previewing === null ? {
                         session: sculptSession,
                         enabled: sculptActive,
                         settings: sculptSettings,
@@ -805,6 +832,10 @@ function App() {
                       light={light}
                       view={cameraView}
                       onStats={onViewerStats}
+                      onPick={sculptActive || previewing !== null
+                        ? null
+                        : (centre) => setEditPick({ centre, radius: PICK_RADIUS })}
+                      pick={editPick?.centre ?? null}
                     />
                   </Suspense>
                 ) : activeJob ? (

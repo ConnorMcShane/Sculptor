@@ -714,3 +714,116 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   color: var(--text-muted);
   background: var(--surface-sunken);
 }
+
+/* Edit with AI (Step 7) */
+.edit-panel {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.12));
+  border-radius: 10px;
+}
+.edit-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.edit-field textarea {
+  width: 100%;
+  resize: vertical;
+  font: inherit;
+}
+.edit-pick {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.edit-pending,
+.edit-versions {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.edit-pending li {
+  font-size: 13px;
+  opacity: 0.85;
+}
+.edit-pending li span {
+  margin-left: 6px;
+  opacity: 0.7;
+}
+.edit-version {
+  display: grid;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 13px;
+}
+.edit-version-head {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.edit-instruction {
+  opacity: 0.85;
+}
+.edit-note,
+.edit-size,
+.edit-check {
+  margin: 0;
+}
+.edit-error {
+  margin: 0;
+  color: #ff8a7a;
+}
+.edit-check.pass {
+  color: #9be3a6;
+}
+.edit-check.fail {
+  color: #ffb07a;
+}
+.edit-badge {
+  justify-self: start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: rgba(255, 190, 90, 0.16);
+}
+.edit-saw-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+.edit-saw-grid img {
+  width: 100%;
+  border-radius: 4px;
+}
+.edit-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.preview-label {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: rgba(255, 190, 90, 0.2);
+  white-space: nowrap;
+}
+
+/* Visually hidden, still read by screen readers (labels without visible text). */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

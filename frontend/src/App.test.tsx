@@ -52,7 +52,8 @@ function mockApi(setup: SetupStatus) {
     const url = String(input)
     const body = url.endsWith('/api/status') ? setup
       : url.endsWith('/api/jobs') ? []
-        : { status: 'idle', logs: [] }
+        : url.endsWith('/edits') ? { versions: [], pending: [], accepted: null }
+          : { status: 'idle', logs: [] }
     return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
   }))
 }
@@ -141,7 +142,8 @@ describe('Sculptor', () => {
         }
         const body = url.endsWith('/api/status') ? readySetup
           : url.endsWith('/api/jobs') ? [current()]
-            : { status: 'idle', logs: [] }
+            : url.endsWith('/edits') ? { versions: [], pending: [], accepted: null }
+              : { status: 'idle', logs: [] }
         return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
       }))
     }
@@ -206,7 +208,8 @@ describe('Sculptor', () => {
         }
         const body = url.endsWith('/api/status') ? readySetup
           : url.endsWith('/api/jobs') ? [second, running, first]
-            : { status: 'idle', logs: [] }
+            : url.endsWith('/edits') ? { versions: [], pending: [], accepted: null }
+              : { status: 'idle', logs: [] }
         return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
       }))
     }
@@ -270,7 +273,8 @@ describe('Sculptor', () => {
         const url = String(input)
         const body = url.endsWith('/api/status') ? readySetup
           : url.endsWith('/api/jobs') ? [job]
-            : { status: 'idle', logs: [] }
+            : url.endsWith('/edits') ? { versions: [], pending: [], accepted: null }
+              : { status: 'idle', logs: [] }
         return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
       }))
     }

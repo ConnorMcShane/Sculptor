@@ -150,6 +150,51 @@ export type MeshDiagnostics = {
   warning: string
 }
 
+/** A point on the model in normalised bounding-box coordinates (0 to 1 on each axis). */
+export type EditPick = { centre: [number, number, number]; radius: number }
+
+export type EditToolCall = {
+  name?: string
+  arguments?: Record<string, unknown>
+  ok?: boolean
+  summary?: string | null
+  error?: string | null
+}
+
+export type EditVersion = {
+  number: number
+  instruction: string
+  pick: EditPick | null
+  status: 'ready' | 'no_change' | 'failed'
+  note: string
+  tool_calls: EditToolCall[]
+  texture: 'kept' | 'baked' | 'none'
+  untextured_area_pct: number
+  self_check: { round: number; verdict: 'YES' | 'NO'; reason: string }[]
+  located: unknown[]
+  size_mm_before: { x: number; y: number; z: number } | null
+  size_mm_after: { x: number; y: number; z: number } | null
+  stop_reason?: string | null
+  created_at: string
+  error?: string
+}
+
+export type EditPending = {
+  id: string
+  status: 'queued' | 'running'
+  stage: string | null
+  version: number
+  instruction: string
+}
+
+export type EditList = {
+  versions: EditVersion[]
+  pending: EditPending[]
+  accepted: number | null
+}
+
+export type EditRequest = { instruction: string; pick?: EditPick; vision?: boolean }
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`/api${path}`, init)
   if (!response.ok) {
@@ -185,6 +230,20 @@ export const api = {
     form.append('settings', JSON.stringify(settings))
     return request<GenerationJob>('/jobs', { method: 'POST', body: form })
   },
+  listEdits: (id: string) => request<EditList>(`/jobs/${id}/edits`),
+  createEdit: (id: string, body: EditRequest) =>
+    request<GenerationJob>(`/jobs/${id}/edits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ vision: true, ...body }),
+    }),
+  acceptEdit: (id: string, number: number) =>
+    request<GenerationJob>(`/jobs/${id}/edits/${number}/accept`, { method: 'POST' }),
+  discardEdit: (id: string, number: number) =>
+    request<{ deleted: number }>(`/jobs/${id}/edits/${number}`, { method: 'DELETE' }),
+  editModelUrl: (id: string, number: number) => `/api/jobs/${id}/edits/${number}/model`,
+  editViewUrl: (id: string, number: number, name: string) =>
+    `/api/jobs/${id}/edits/${number}/views/${name}`,
   makeImages: (input: ImageRequest) =>
     request<GenerationJob>('/images', { method: 'POST', body: buildImageForm(input) }),
   candidateUrl: (jobId: string, index: number) => `/api/jobs/${jobId}/candidates/${index}`,
