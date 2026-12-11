@@ -62,7 +62,8 @@ def _system_prompt(desc: dict, pick: dict | None, vision: bool) -> str:
     lines = [
         "You edit a 3D model for 3D printing by calling tools. You can change its shape, size, "
         "orientation and base. You cannot change its colours.",
-        "Units are millimetres. The up axis is y, so height is the y size.",
+        "Units are millimetres. Axes: x is left-right (width), y is up (height), z is front-back "
+        "(depth). So \"symmetric left to right\" is a mirror on the x axis.",
         "Region coordinates are normalised to the bounding box: 0 is the minimum and 1 the "
         "maximum on each axis.",
         f"The model now (from describe): {json.dumps(desc)}",
@@ -191,7 +192,10 @@ def _grounding_boxes(reply: str) -> list[list[float]]:
 
 
 def _verdict(reply: str) -> str:
-    first = re.sub(r"[^A-Za-z]", "", (reply.strip().split() or [""])[0]).upper()
+    """YES or NO from the last non-empty line (the first word of it); anything else is UNCLEAR."""
+    lines = [line for line in reply.strip().splitlines() if line.strip()]
+    last = lines[-1] if lines else ""
+    first = re.sub(r"[^A-Za-z]", "", (last.split() or [""])[0]).upper()
     return first if first in ("YES", "NO") else "UNCLEAR"
 
 
@@ -543,9 +547,11 @@ def _self_check(run: Run, round_no: int) -> str:
         f"Measured before: {json.dumps(_measured(run.source_desc))}\n"
         f"Measured after: {json.dumps(_measured(after_desc))}\n"
         f"Changes made: {'; '.join(run.summaries) or 'none'}\n"
-        "The first image shows the model before, the second after. Sizes and face counts above "
-        "are measured: trust them. Judge only what the pictures can show. Does the after model "
-        "satisfy the request? Reply YES, or NO: <what is wrong>."
+        "The first image shows the model before, the second after. The measured numbers above are "
+        "exact: where they answer the request, trust them over the pictures. Reply NO only if the "
+        "pictures clearly show a broken, missing or misplaced part, or a change the request did not "
+        "ask for. Small shape details you cannot see clearly are not a reason for NO. First say in "
+        "one sentence what you checked, then on the last line write YES or NO."
     )
     reply, _ = _generate(run, [{"role": "user", "content": prompt}], f"self_check_{round_no}",
                          images=[before, after])

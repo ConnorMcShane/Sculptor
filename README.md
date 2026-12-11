@@ -148,6 +148,28 @@ npm --prefix frontend run build
 
 The inference environment is isolated in `.inference-venv`. The engine is the upstream Pixal3D-MLX project, pinned to the commit in `engine_patches/BASE_COMMIT` and cloned into the git-ignored `engine/` directory. Sculptor's engine changes are kept in `engine_patches/pixal3d-mlx.patch`, which `./scripts/setup_runtime.sh` applies on top of that commit. After editing the engine clone, run `./scripts/refresh_engine_patch.sh` to update the patch. Run `./scripts/setup_runtime.sh` (or use the setup screen) to install or update it.
 
+## AI edits (local)
+
+After a model is made, the **Edit** panel changes it from a plain-language instruction, for example
+"make it 80 mm tall", "add a round base 4 mm thick", "make it symmetric left to right", or "reduce it
+to 100k faces". A local language model (Qwen3.5-9B, 4-bit, through mlx-vlm) chooses from a fixed set
+of mesh operations; it cannot paint or delete the model.
+
+- Each edit is a new version. Versions are kept until you accept one (the accepted model replaces the
+  original, which is kept as a backup) or discard it.
+- Edits run in `.llm-venv`, one at a time, and are stopped after 20 minutes (`SCULPTOR_EDIT_TIMEOUT_S`).
+  An edit cannot be resumed; a failed one is shown with its error.
+- Requests that name a part ("the head") need the model to find it in the rendered views first. Those
+  finds are unreliable at present (see `docs/plans/04-RESULTS.md`), so a named-part edit can smooth the
+  wrong area. Check the before and after views before you accept.
+- Shape edits keep the texture where it survives: a base or a cut adds plain colour on the new faces,
+  and the version says what share of the surface that is.
+- "Watertight" means the mesh is a closed solid: no open edges, and manifold3d accepts it. Places where
+  separate surfaces touch are reported but allowed, so check a model in your slicer before printing.
+
+Setup: no script creates `.llm-venv` yet. Create it by hand with Python 3.12 and install `backend/requirements-llm.txt` into it; the model downloads from Hugging Face on first use.
+The eval harness is `scripts/eval_edits.py`; `--fake` runs it without the model.
+
 ## Project layout
 
 ```text

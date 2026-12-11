@@ -207,3 +207,78 @@ is, not because of this change.
 - Every real-model step: row 9 raw replies, self-check calibration (rows 1, 8), median generate
   time, the mini eval (1, 3, 9, 10, 13), then the full eval (Step G), and the six render notes.
 - README and Step H.
+
+## Haiku part: real-model checks and the full eval (2026-12-11)
+
+Run on the real Qwen3.5-9B-4bit model, the angel (500k faces), port 8013, one row at a time.
+
+**500k timing** (`pytest -m slow`, alone): describe 1.67, flatten_base 1.06, add_base 1.06,
+mirror 1.17, boolean_primitive 1.07, simplify 1.54, repair 0.93, smooth_region 0.89, the rest
+≤ 0.06 s. All under the bars (simplify under 30 s).
+
+**Mini real eval** (rows 1, 3, 9, 10, 13; gate: ≥ 4 of 5 pass): 4 of 5 pass, so the gate is met.
+Row 10 fails (head smoothing moved vertices outside the head box by 4.2 mm).
+
+**Self-check calibration.** Plan E10 asks for rows 1 and 8 to both get YES. Results on the saved
+mini outputs (real model, temperature 0):
+
+| prompt version | row 1 | row 3 | row 9 | row 10 | note |
+| --- | --- | --- | --- | --- | --- |
+| first (numbers, "Does it satisfy?") | NO | NO | NO | NO | NO on correct edits; row 1 "width changed", row 3 "height 1 mm" against a measured +4 mm |
+| narrowed ("NO only if clearly broken") | NO | NO | YES | NO | bare verdicts, no reasons |
+| reason first, verdict last line | YES | YES | YES | YES | **false YES on row 10** (which fails its check) |
+
+The final version (reason first) is what the full eval ran with. Its parser was changed to read the last
+line. **The self-check is not calibrated.** It says YES to everything in the mini set, so it cannot
+catch failures, and the plan's calibration bar (rows 1 and 8 YES, and a discriminating check) is
+not met. Options for the owner: keep it advisory (current), or drop it and rely on the row checks.
+
+**Full 15-row eval, cycle 0** (the code at commit `28427b5` plus the self-check change above):
+
+| row | result | secs | key check / cause |
+| --- | --- | --- | --- |
+| 1 | PASS | 155 | 80.00 mm, texture kept |
+| 2 | PASS | 155 | 120.00 mm, x/z ratio unchanged |
+| 3 | PASS | 155 | +4.00 mm, watertight, patched, body match 100% |
+| 4 | PASS | 150 | bottom area 563 → 595 mm², height −0.10 mm, body match 100% |
+| 5 | FAIL | 125 | mirrored on **z**, not x: symmetry x 0.74. Prompt never said which axis is left-right |
+| 6 | PASS | 160 | smooth_region with the pick region; outside-radius vertices unchanged |
+| 7 | PASS | 125 | 96,944 faces, watertight, body match 99.2% |
+| 8 | PASS | 165 | rotate 180° about y, bounding box unchanged |
+| 9 | PASS | 195 | 53.00 mm, set_size_mm then add_base |
+| 10 | FAIL | 351 | head located inside the box; 1.0 mm moved outside the head box (4.2 mm in the mini run). Also called repair twice, which the prompt forbids unless asked |
+| 11 | FAIL | 205 | located wings centre outside the labelled box; z range about 0.2 too far forward; everything else moved up to 27 mm |
+| 12 | FAIL | 255 | located hands centre (0.69, 0.73, 0.57) outside the labelled box; the same miss as the first real run |
+| 13 | PASS | 80 | no change, explained |
+| 14 | PASS | 80 | no change, model intact |
+| 15 | FAIL | 325 | located the robe's hem centre (0.50, 0.40, 0.53), outside the hem box (y 0–0.12) |
+
+Tallies, cycle 0: **tools 10/11**, **vision 0/4**, false YES 2 (rows 5 and 11), false NO 0.
+Median generate call, all 63 calls: **32.9 s** (loop calls 34.6 s), against a 30 s target: missed
+narrowly. Peak RSS 4.2–5.5 GB per row. Raw data: `scratchpad/real_full/results_cycle0.json`.
+
+**Cycle 1 (one prompt fix):** added the axis mapping to the system prompt ("x is left-right, z is
+front-back"). Reran row 5 only: **PASS**, 140 s, symmetry x 1.00. Tools are now **11/11**.
+Raw data for row 5 in `results.json`; cycle 0 in `results_cycle0.json`.
+
+**Vision rows (10, 11, 12, 15) are not fixed.** Each needs a change beyond the prompt:
+- The located box is the model's grounding output, then the 7 × 7 grid and the right-view
+  depth. For the wings, the depth comes out about 0.2 too far forward, which points at the
+  right-view mapping in `_locate`, not the prompt.
+- For the head, the smoothing reaches past the labelled box, so the region needs a tighter
+  falloff or a smaller box. The rendered face also looks smudged after smoothing, which the
+  head check doesn't measure.
+- Not tried: moving the smoothing from region boxes to the located boxes' own falloff.
+
+Plan G allows three cycles; I used one, for the axis fix. The vision cycles need the `locate`
+geometry work above, which I have not done.
+
+**Renders** (`scratchpad/real_full/renders/`, looked at by eye, one line each):
+- row 3: round base under the hem, texture the right way up and unchanged.
+- row 4: bottom flattened, hem edge cut, body unchanged.
+- row 5 (after the axis fix): front view symmetric.
+- row 7: simplified, no visible change in shape or texture.
+- row 10: the smoothed face looks smudged, eyes and mouth blurred. The head check passes its
+  box test but misses this.
+- row 11: wings look slightly narrower, with no obvious damage. The check still fails on the
+  located box.

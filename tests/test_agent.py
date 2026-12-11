@@ -352,3 +352,5 @@ def test_the_verdict_reads_only_the_first_word():
     assert _verdict("YES, it is 50 mm.") == "YES"
     assert _verdict("No: too tall") == "NO"
     assert _verdict("It looks like YES") == "UNCLEAR"
+    assert _verdict("I checked the head.\n\nYES") == "YES"  # reason first, verdict on the last line
+    assert _verdict("Checked the base.\nNO: 1 mm, not 4") == "NO"
