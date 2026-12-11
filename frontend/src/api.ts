@@ -168,7 +168,7 @@ export type EditVersion = {
   status: 'ready' | 'no_change' | 'failed'
   note: string
   tool_calls: EditToolCall[]
-  texture: 'kept' | 'baked' | 'none'
+  texture: 'kept' | 'patched' | 'baked' | 'none'
   untextured_area_pct: number
   self_check: { round: number; verdict: 'YES' | 'NO'; reason: string }[]
   located: unknown[]

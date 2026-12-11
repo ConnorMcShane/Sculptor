@@ -122,9 +122,11 @@ def _perspective(fovy: float, near: float, far: float) -> np.ndarray:
     return m
 
 
-def _camera(mesh: trimesh.Trimesh, name: str):
-    centre = (mesh.bounds[0] + mesh.bounds[1]) / 2
-    radius = float(np.linalg.norm(mesh.extents)) / 2
+def _camera(mesh: trimesh.Trimesh, name: str, frame=None):
+    lo, hi = (np.asarray(frame[0], float), np.asarray(frame[1], float)) if frame is not None \
+        else (mesh.bounds[0], mesh.bounds[1])
+    centre = (lo + hi) / 2
+    radius = float(np.linalg.norm(hi - lo)) / 2
     radius = max(radius, 1e-9)
     direction = np.asarray(VIEW_DIRECTIONS[name], dtype=np.float64)
     direction /= np.linalg.norm(direction)
@@ -144,8 +146,12 @@ def render(
     size: int = 512,
     pick=None,
     shading: str = "lit",
+    frame=None,
 ) -> list[View]:
     """Render the mesh from each named view.
+
+    `frame=(lo, hi)` fits the camera to those bounds instead of the mesh's own, so renders of a
+    model before and after an edit line up pixel for pixel.
 
     `shading="unlit"` draws the texture (or grey) at full brightness, which the texture
     tests use. `pick=(x, y)` in normalised image coordinates (0-1) also records the world
@@ -177,7 +183,9 @@ def render(
         material = getattr(mesh.visual, "material", None)
         picture = getattr(material, "baseColorTexture", None) if has_uv else None
         if picture is not None:
-            arr = np.asarray(picture.convert("RGBA"), dtype=np.uint8)
+            # trimesh's UVs put v = 0 at the bottom row of the image (as glTF viewers show it).
+            # GL texture data starts at t = 0, so upload the image bottom row first.
+            arr = np.ascontiguousarray(np.flipud(np.asarray(picture.convert("RGBA"), dtype=np.uint8)))
             tex = ctx.texture((arr.shape[1], arr.shape[0]), 4, arr.tobytes())
             has_tex = 1
         else:
@@ -191,7 +199,7 @@ def render(
 
         results: list[View] = []
         for index, name in enumerate(names):
-            view_m, proj_m, near, far = _camera(mesh, name)
+            view_m, proj_m, near, far = _camera(mesh, name, frame)
             prog["mvp"].write((proj_m @ view_m).T.astype("f4").tobytes())
             prog["nmat"].write(np.linalg.inv(view_m[:3, :3]).T.astype("f4").tobytes())
             light = np.array([0.3, 0.4, 1.0])

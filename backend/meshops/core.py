@@ -24,7 +24,7 @@ class OpError(ValueError):
 class OpResult:
     mesh: trimesh.Trimesh
     summary: str
-    texture: str = "none"  # "kept" | "baked" | "none"
+    texture: str = "none"  # "kept" | "patched" | "baked" | "none"
     untextured_area_pct: float = 0.0
     changed: bool = True
     data: dict[str, Any] = field(default_factory=dict)

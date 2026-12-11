@@ -171,6 +171,44 @@ JOB_KINDS = ("shape", "image", "edit")
 # The LLM runner (mlx-vlm and the renderer) lives in .llm-venv. SCULPTOR_LLM_PYTHON overrides it,
 # which the tests use with a fake runner.
 LLM_PYTHON = Path(os.environ.get("SCULPTOR_LLM_PYTHON", PROJECT_ROOT / ".llm-venv" / "bin" / "python"))
+# An edit runner that has not finished in this many seconds is stopped and its job fails.
+EDIT_TIMEOUT_S = float(os.environ.get("SCULPTOR_EDIT_TIMEOUT_S", "1200"))
+
+
+class RunnerTimeout(Exception):
+    """A runner went past its wall-clock limit and was stopped."""
+
+
+def _stop_group(pid: int, grace: float = 5.0, process: subprocess.Popen | None = None) -> None:
+    """SIGTERM the process group, then SIGKILL it if it is still there after `grace` seconds.
+
+    With the Popen, waiting on it also reaps the leader. Without it (a pid from the registry),
+    the group is polled; EPERM there means only an unreaped leader is left, so it is done.
+    """
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    if process is not None:
+        try:
+            process.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        deadline = time.time() + grace
+        while time.time() < deadline:
+            try:
+                os.killpg(pid, 0)
+            except (ProcessLookupError, PermissionError):
+                return
+            time.sleep(0.1)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    if process is not None:
+        process.wait()
 BACKEND_DIR = Path(__file__).resolve().parent
 MAX_INSTRUCTION_CHARACTERS = 1000
 DEFAULT_JOB_KIND = "shape"
@@ -600,7 +638,7 @@ class JobManager:
             env["PYTHONUNBUFFERED"] = "1"
             command = self._edit_command(job, source)
             return_code = self._spawn(job, command, start_stage="Reading the model",
-                                      cwd=BACKEND_DIR, env=env)
+                                      cwd=BACKEND_DIR, env=env, timeout=EDIT_TIMEOUT_S)
             with self.lock:
                 self.processes.pop(job_id, None)
             run_path = job_dir / "run.json"
@@ -618,6 +656,9 @@ class JobManager:
                     edit_store.write_version(parent_dir, number, record, job_dir / "out.glb")
                 else:
                     edit_store.write_version(parent_dir, number, record, None)
+        except RunnerTimeout:
+            minutes = EDIT_TIMEOUT_S / 60
+            error = f"The edit took too long and was stopped (limit {minutes:g} min)."
         except Exception as failure:
             error = f"Could not run the edit: {failure}"
         with self.lock:
@@ -735,6 +776,23 @@ class JobManager:
             job, command, action="start", fallback="No diagnostic output was captured.",
             start_stage="Loading local model weights",
         )
+
+    def stop_edits(self) -> None:
+        """Stop every running edit runner. Called on shutdown: an edit cannot be resumed, so a
+        runner left behind would only hold the model's memory with nothing to report to."""
+        with self.lock:
+            running = [(job, self.processes.get(job["id"])) for job in self.jobs.values()
+                       if job.get("kind") == "edit" and job.get("status") == "running"]
+        for job, process in running:
+            pid = process.pid if process else job.get("pid")
+            if isinstance(pid, int):
+                _stop_group(pid, grace=2.0, process=process)
+            with self.lock:
+                job.update(status="failed", stage="Failed", finished_at=_now(),
+                           error="The server stopped during the edit.")
+        if running:
+            with self.lock:
+                self.save()
 
     def cancel(self, job_id: str) -> dict[str, Any]:
         with self.lock:
@@ -912,10 +970,13 @@ class JobManager:
         *,
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> int:
         """Run one command for a job, recording its pid, and return its exit code.
 
-        Engine jobs run in the engine folder; image jobs pass their own cwd and env.
+        Engine jobs run in the engine folder; image jobs pass their own cwd and env. With a
+        timeout, a run that goes past it is stopped (its whole process group) and RunnerTimeout
+        is raised.
         """
         job_id = job["id"]
         with _log_path(job_id).open("ab") as log:
@@ -930,7 +991,11 @@ class JobManager:
                 if start_stage:
                     job["stage"] = start_stage
                 self.save()
-            return process.wait()
+            try:
+                return process.wait() if timeout is None else process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _stop_group(process.pid, process=process)
+                raise RunnerTimeout(timeout) from None
 
     def _execute(
         self,
@@ -1048,6 +1113,8 @@ def _version_record(number: int, settings: dict[str, Any], run: dict[str, Any]) 
         "size_mm_after": run.get("size_mm_after"),
         "vision": run.get("vision"),
         "seconds": run.get("seconds"),
+        "generate_seconds": run.get("generate_seconds"),
+        "render_seconds": run.get("render_seconds"),
         "peak_rss_gb": run.get("peak_rss_gb"),
         "created_at": _now(),
     }
@@ -1253,6 +1320,11 @@ def reorder_queue(request: QueueOrder) -> list[dict[str, Any]]:
 @app.on_event("startup")
 def start_queue() -> None:
     threading.Thread(target=manager.queue_loop, daemon=True).start()
+
+
+@app.on_event("shutdown")
+def stop_edit_runners() -> None:
+    manager.stop_edits()
 
 
 @app.get("/api/jobs")

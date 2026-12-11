@@ -4,12 +4,14 @@
         --instruction-file instr.txt --pick '{"centre":[0.5,0.7,0.5],"radius":0.1}' | none \
         --out out.glb --log log.json [--vision on|off] [--sheets DIR]
 
-Exit status 0 on success (changed or no_change). The log is always written.
+Exit status 0 on success (changed or no_change). The log is always written, with every raw
+reply, the time each generate call took, and the time spent rendering.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import resource
 import sys
 import time
@@ -24,18 +26,27 @@ if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 from meshops import OpError, apply, contact_sheet, load_glb, save_glb, unproject  # noqa: E402
-from meshops.core import MM  # noqa: E402
 from meshops.render import VIEW_NAMES, render  # noqa: E402
 from meshops.tools import TOOLS  # noqa: E402
 
-MAX_TOOL_CALLS = 8
+MAX_TOOL_CALLS = 8  # counted calls; a describe answered from cache does not count
+MAX_IDLE = 2  # consecutive calls that change nothing (repeats, cached describes) end the loop
 MAX_SELF_CHECK_ROUNDS = 2  # the first check, then one correction, then a second check
 GROUND_SIZE = 512
+REGION_TOOLS = ("smooth_region", "scale_region")
+BAND_SLACK = 0.02  # a box region counts as a whole-model height band within this of 0 and 1
+SAMPLE_GRID = 7  # unproject a 7 x 7 grid inside each grounding box
+BOX_PAD = 0.10  # pad each located box by this fraction of its size on every side
+
+NUDGE = "If the request is now satisfied, reply with a one-sentence note for the user and no tool call."
 
 LOCATE_TOOL = {
     "name": "locate",
-    "description": ("Find a part of the model by name in the rendered views. Returns the "
-                    "normalised centre and radius, to use as a region with kind \"located\"."),
+    "description": ("Find a named part of the model, such as \"the head\", \"the wings\" or \"the hem "
+                    "of the robe\", in rendered views. Finds every instance (both wings). Returns "
+                    "a region id: then call smooth_region or scale_region with region "
+                    "{\"kind\": \"located\", \"id\": <id>}. Call this before any region tool "
+                    "when the user names a part and did not pick a point."),
     "input_schema": {
         "type": "object",
         "properties": {"description": {"type": "string"}},
@@ -43,97 +54,148 @@ LOCATE_TOOL = {
     },
 }
 
+UNSUPPORTED = ("changing colour, paint or texture; deleting the model or a part of it; adding "
+               "objects other than a base; text or engraving; changing the pose")
+
 
 def _system_prompt(desc: dict, pick: dict | None, vision: bool) -> str:
-    tools = list(TOOLS) + ([LOCATE_TOOL] if vision else [])
     lines = [
-        "You edit a 3D model with tools.",
-        "Units: millimetres. Up axis: y. The model's lowest point is at y = 0 after drop_to_floor.",
-        "Regions use normalised bounding-box coordinates: 0 is the minimum and 1 is the maximum "
-        "on each axis.",
-        f"Current model: {json.dumps(desc)}",
+        "You edit a 3D model for 3D printing by calling tools. You can change its shape, size, "
+        "orientation and base. You cannot change its colours.",
+        "Units are millimetres. The up axis is y, so height is the y size.",
+        "Region coordinates are normalised to the bounding box: 0 is the minimum and 1 the "
+        "maximum on each axis.",
+        f"The model now (from describe): {json.dumps(desc)}",
     ]
+    if vision:
+        lines.append("The image shows the model as it is now, from six labelled views.")
     if pick is not None:
         lines.append(
-            "The user picked a point on the model at normalised "
-            f"{pick['centre']} (radius {pick['radius']}). When the request refers to the area "
-            "they picked, use the region {\"kind\": \"pick\", \"centre\": ..., \"radius\": ...}."
+            f"The user picked a point on the model at normalised {pick['centre']} (radius "
+            f"{pick['radius']}), shown as a red ring. When the request is about the area they "
+            "picked, use region {\"kind\": \"pick\", \"centre\": " + json.dumps(pick["centre"])
+            + ", \"radius\": " + json.dumps(pick["radius"]) + "}."
         )
     lines += [
         "Rules:",
-        "- Use only the tools. To call one, reply only with "
-        "<tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call>. "
-        "You may put several calls in one reply.",
-        "- If the request is impossible or unclear, call no tool and explain why in plain words.",
-        "- Make the smallest change that satisfies the request.",
-        "- When the change is done, reply with a short note for the user and no tool call.",
-        "Tools:",
-        json.dumps(tools),
+        "1. Do only what the request asks. Do not call drop_to_floor, flatten_base or repair "
+        "unless the request needs them. add_base may follow drop_to_floor, and \"for printing\" "
+        "allows repair.",
+        "2. \"N mm tall\" and \"without changing proportions\" mean set_size_mm with axis y, "
+        "size_mm N and uniform true, and nothing else.",
+        "3. When the request asks for a size and a base, set the size first, then add the base.",
+    ]
+    if vision and pick is None:
+        lines.append("4. When the request names a part of the model, call locate with that part "
+                     "first, then use the region it returns. Use a box region only for a height "
+                     "band across the whole model, such as the bottom 10%.")
+    else:
+        lines.append("4. Use the region that matches the request.")
+    lines += [
+        f"5. Some requests cannot be done with the tools: {UNSUPPORTED}. For those, call no tool "
+        "and reply with one sentence saying why. Example: for \"Paint it red\", reply \"I can't "
+        "change colours, only the shape, size and base, so I left the model as it is.\"",
+        "6. The numbers above are current; call describe only after a change, to check it.",
+        "7. When the change is done, reply with one short sentence for the user and no tool call.",
     ]
     return "\n".join(lines)
 
 
-_CALL_OPEN = "<tool_call>"
-_CALL_CLOSE = "</tool_call>"
+# --- parsing the model's replies ------------------------------------------------------------
+
+_CALL_BLOCK = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.S)
+_FUNCTION = re.compile(r"<function=([^>\s]+)\s*>(.*?)(?:</function>|(?=<function=)|$)", re.S)
+_PARAMETER = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.S)
+
+
+def _value(text: str):
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+def _check(parsed) -> dict:
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("name"), str):
+        return {"error": "A tool call needs a JSON object with a \"name\" string."}
+    arguments = parsed.get("arguments", parsed.get("parameters", {}))
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except json.JSONDecodeError:
+            return {"error": "The \"arguments\" of a tool call must be an object."}
+    if not isinstance(arguments, dict):
+        return {"error": "The \"arguments\" of a tool call must be an object."}
+    return {"name": parsed["name"], "arguments": arguments}
+
+
+def _json_calls(body: str) -> list:
+    """Every JSON object in a tool-call body, ignoring stray braces, commas and whitespace."""
+    decoder = json.JSONDecoder()
+    items, pos, text = [], 0, body.strip()
+    while pos < len(text):
+        while pos < len(text) and text[pos] in " \t\r\n,}]":
+            pos += 1
+        if pos >= len(text):
+            break
+        try:
+            parsed, end = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError as exc:
+            if not items:
+                return [{"error": f"Malformed JSON in tool call: {exc.msg}."}]
+            break  # trailing text after good calls is ignored
+        items.append(_check(parsed))
+        pos = end
+    return items or [{"error": "An empty tool call."}]
 
 
 def parse_tool_calls(reply: str) -> list:
-    """Return a list of dicts {name, arguments} or {error: str}, in order."""
+    """Return a list of dicts {name, arguments} or {error: str}, in order.
+
+    Accepts Qwen's native format (<function=NAME><parameter=P>value</parameter></function>) and
+    JSON objects inside <tool_call> tags, including several per tag and a missing closing tag.
+    """
+    bodies = [m.group(1) for m in _CALL_BLOCK.finditer(reply)]
+    if not bodies and "<function=" in reply:
+        bodies = [reply]
     items = []
-    pos = 0
-    while True:
-        start = reply.find(_CALL_OPEN, pos)
-        if start < 0:
-            break
-        end = reply.find(_CALL_CLOSE, start)
-        body = reply[start + len(_CALL_OPEN): end if end >= 0 else len(reply)]
-        pos = (end + len(_CALL_CLOSE)) if end >= 0 else len(reply)
-        try:
-            parsed = json.loads(body.strip())
-        except json.JSONDecodeError as exc:
-            items.append({"error": f"Malformed JSON in tool call: {exc.msg}."})
-            continue
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("name"), str):
-            items.append({"error": "A tool call needs a JSON object with a \"name\" string."})
-            continue
-        arguments = parsed.get("arguments", {})
-        if not isinstance(arguments, dict):
-            items.append({"error": "The \"arguments\" of a tool call must be an object."})
-            continue
-        items.append({"name": parsed["name"], "arguments": arguments})
+    for body in bodies:
+        functions = list(_FUNCTION.finditer(body))
+        if functions:
+            for function in functions:
+                arguments = {m.group(1): _value(m.group(2)) for m in _PARAMETER.finditer(function.group(2))}
+                items.append({"name": function.group(1).strip(), "arguments": arguments})
+        else:
+            items.extend(_json_calls(body))
     return items
 
 
 def _clean_reply(reply: str) -> str:
-    text = reply
-    while _CALL_OPEN in text:
-        start = text.find(_CALL_OPEN)
-        end = text.find(_CALL_CLOSE, start)
-        text = text[:start] + (text[end + len(_CALL_CLOSE):] if end >= 0 else "")
+    text = re.sub(r"<tool_call>.*?(?:</tool_call>|$)", "", reply, flags=re.S)
+    text = re.sub(r"<function=.*?(?:</function>|$)", "", text, flags=re.S)
     return text.strip()
 
 
-def _grounding_box(reply: str):
-    import re
+def _grounding_boxes(reply: str) -> list[list[float]]:
+    """Every [x1, y1, x2, y2] box in a reply, in 0-1000 coordinates, with x1 < x2 and y1 < y2."""
+    boxes = []
+    for m in re.finditer(r"\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]",
+                         reply):
+        x1, y1, x2, y2 = (float(v) for v in m.groups())
+        x1, x2 = sorted((x1, x2))
+        y1, y2 = sorted((y1, y2))
+        if x2 - x1 > 1 and y2 - y1 > 1:
+            boxes.append([max(0.0, x1), max(0.0, y1), min(1000.0, x2), min(1000.0, y2)])
+    return boxes
 
-    m = re.search(r"\[\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\]", reply)
-    if not m:
-        return None
-    return [float(v) for v in m.groups()]
+
+def _verdict(reply: str) -> str:
+    first = re.sub(r"[^A-Za-z]", "", (reply.strip().split() or [""])[0]).upper()
+    return first if first in ("YES", "NO") else "UNCLEAR"
 
 
-def _draw_pick(view, pick):
-    if pick is None:
-        return view.rgb
-    picture = Image.fromarray(view.rgb.copy())
-    draw = ImageDraw.Draw(picture)
-    lo = np.asarray(view.extra["bounds_lo"])
-    hi = np.asarray(view.extra["bounds_hi"])
-    world = lo + np.asarray(pick["centre"]) * (hi - lo)
-    x, y = view.project(world[None, :])[0]
-    r = max(4, int(view.size * 0.02))
-    draw.ellipse([x - r, y - r, x + r, y + r], outline=(255, 0, 0), width=3)
-    return np.asarray(picture)
+# --- the run ----------------------------------------------------------------------------------
 
 
 @dataclass
@@ -146,7 +208,9 @@ class Run:
     sheets: Path | None
     original: object
     current: object = None
+    version: int = 0  # bumped on every geometry change
     calls: int = 0
+    idle: int = 0
     stop_reason: str = "no_tool_call"
     rounds: list = field(default_factory=list)
     self_check: list = field(default_factory=list)
@@ -155,38 +219,108 @@ class Run:
     untextured_area_pct: float = 0.0
     note: str = ""
     located: list = field(default_factory=list)
+    regions: dict = field(default_factory=dict)
+    generations: list = field(default_factory=list)
+    render_seconds: float = 0.0
+    describe_version: int = 0  # the system prompt already holds describe for version 0
+    describe_summary: str = ""
+    describe_data: dict | None = None
+    last_success: tuple | None = None
+    summaries: list = field(default_factory=list)
+    _sheet: object = None
+    _before: object = None
+    _sheet_version: int = -1
     _views: dict | None = None
-    _views_for: int = -1
+    _views_version: int = -1
 
 
-def _views(run: Run, names=("front", "right", "three_quarter")):
-    if run._views is None or run._views_for != id(run.current):
-        run._views = {}
-        run._views_for = id(run.current)
-    missing = [n for n in names if n not in run._views]
-    if missing:
-        for v in render(run.current, missing, size=GROUND_SIZE, shading="lit"):
-            v.extra["bounds_lo"] = run.current.bounds[0].tolist()
-            v.extra["bounds_hi"] = run.current.bounds[1].tolist()
-            run._views[v.name] = v
-    return run._views
+def _generate(run: Run, messages: list, purpose: str, images=(), tools=None) -> tuple[str, float]:
+    started = time.time()
+    reply = run.generator.generate(messages, tools=tools, images=list(images))
+    seconds = round(time.time() - started, 2)
+    run.generations.append({"purpose": purpose, "seconds": seconds, "images": len(images)})
+    return reply, seconds
 
 
-def _sheet_images(run: Run, mesh, label: str):
+def _draw_pick(view, mesh, pick):
+    if pick is None:
+        return view.rgb
+    picture = Image.fromarray(view.rgb.copy())
+    draw = ImageDraw.Draw(picture)
+    lo, hi = mesh.bounds
+    world = lo + np.asarray(pick["centre"]) * (hi - lo)
+    x, y = view.project(world[None, :])[0]
+    r = max(4, int(view.size * 0.02))
+    draw.ellipse([x - r, y - r, x + r, y + r], outline=(255, 0, 0), width=3)
+    return np.asarray(picture)
+
+
+def _sheet_of(run: Run, mesh, label: str | None):
+    started = time.time()
     views = render(mesh, list(VIEW_NAMES), size=GROUND_SIZE, shading="lit")
     for v in views:
-        v.extra["bounds_lo"] = mesh.bounds[0].tolist()
-        v.extra["bounds_hi"] = mesh.bounds[1].tolist()
-    tiles = []
-    for v in views:
-        view_rgb = _draw_pick(v, run.pick) if (run.pick is not None and label == "after") else v.rgb
-        v.rgb = view_rgb
-        tiles.append(v)
-    sheet = contact_sheet(tiles)
-    if run.sheets is not None:
+        v.rgb = _draw_pick(v, mesh, run.pick)
+    sheet = contact_sheet(views)
+    run.render_seconds += time.time() - started
+    if label and run.sheets is not None:
         run.sheets.mkdir(parents=True, exist_ok=True)
         sheet.save(run.sheets / f"{label}_sheet.png")
     return sheet
+
+
+def _current_sheet(run: Run):
+    """One contact sheet of the model as it is now, rendered once per geometry version."""
+    if run._sheet_version != run.version:
+        run._sheet = _sheet_of(run, run.current, "before" if run.version == 0 else None)
+        run._sheet_version = run.version
+    return run._sheet
+
+
+def _views(run: Run, names=("front", "right", "three_quarter")):
+    if run._views is None or run._views_version != run.version:
+        run._views, run._views_version = {}, run.version
+    missing = [n for n in names if n not in run._views]
+    if missing:
+        started = time.time()
+        for v in render(run.current, missing, size=GROUND_SIZE, shading="lit"):
+            run._views[v.name] = v
+        run.render_seconds += time.time() - started
+    return run._views
+
+
+# --- locate ------------------------------------------------------------------------------------
+
+
+def _ground(run: Run, view, description: str) -> list[list[float]]:
+    prompt = (f"Find {description} in this picture of a 3D model. Give one bounding box for each "
+              "separate instance (for example one per wing) as a JSON list of [x1, y1, x2, y2] "
+              "boxes in 0-1000 coordinates, where (0, 0) is the top-left corner. Reply with only "
+              "the list.")
+    reply, _ = _generate(run, [{"role": "user", "content": prompt}], "locate",
+                         images=[Image.fromarray(view.rgb)])
+    return _grounding_boxes(reply)
+
+
+def _surface_points(view, box) -> np.ndarray:
+    """Visible surface points under a grid inside the box (shrunk 10% to avoid the edges)."""
+    x1, y1, x2, y2 = (v * view.size / 1000.0 for v in box)
+    dx, dy = 0.1 * (x2 - x1), 0.1 * (y2 - y1)
+    points = []
+    for x in np.linspace(x1 + dx, x2 - dx, SAMPLE_GRID):
+        for y in np.linspace(y1 + dy, y2 - dy, SAMPLE_GRID):
+            p = unproject(view, float(x), float(y))
+            if p is not None:
+                points.append(p)
+    return np.asarray(points, dtype=np.float64).reshape(-1, 3)
+
+
+def _span(values: np.ndarray) -> tuple[float, float]:
+    return float(np.min(values)), float(np.max(values))
+
+
+def _overlap(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float] | None:
+    lo, hi = max(a[0], b[0]), min(a[1], b[1])
+    return (lo, hi) if hi >= lo else None
 
 
 def _locate(run: Run, description: str) -> dict:
@@ -194,152 +328,241 @@ def _locate(run: Run, description: str) -> dict:
         return {"ok": False, "error": "locate needs vision, which is off for this edit."}
     lo, hi = run.current.bounds
     extents = hi - lo
-    hits = {}
-    boxes = {}
-
-    def ground(view_name: str):
-        view = _views(run)[view_name]
-        prompt = (f"Give the bounding box of {description} in this image as [x1, y1, x2, y2] "
-                  "using 0-1000 normalised coordinates, where (0,0) is the top-left corner. "
-                  "Reply with only the four numbers in square brackets.")
-        reply = run.generator.generate(
-            [{"role": "user", "content": prompt}], images=[Image.fromarray(view.rgb)])
-        box = _grounding_box(reply)
-        if box is None:
-            return None
-        px = [box[0] * view.size / 1000, box[1] * view.size / 1000,
-              box[2] * view.size / 1000, box[3] * view.size / 1000]
-        cx, cy = (px[0] + px[2]) / 2, (px[1] + px[3]) / 2
-        centre = unproject(view, cx, cy)
-        left = unproject(view, px[0], cy)
-        right = unproject(view, px[2], cy)
-        boxes[view_name] = {"box_1000": box, "view": view_name}
-        if centre is None:
-            return None
-        width = 0.5 * float(np.linalg.norm(right - left)) if left is not None and right is not None \
-            else 0.25 * float(np.max(extents))
-        return {"centre": centre, "radius": width}
-
+    views = _views(run)
+    found = {}
     for name in ("front", "right"):
-        hit = ground(name)
-        if hit is None:
-            return {"ok": False, "error": f"could not find {description!r} in the rendered views."}
-        hits[name] = hit
+        boxes = _ground(run, views[name], description)
+        parts = [(box, _surface_points(views[name], box)) for box in boxes]
+        parts = [(box, pts) for box, pts in parts if len(pts) >= 3]
+        if not parts:
+            return {"ok": False, "error": f"could not find {description!r} in the {name} view."}
+        found[name] = parts
 
-    agree = abs(hits["front"]["centre"][1] - hits["right"]["centre"][1]) <= 0.1 * extents[1]
+    # Each front-view part gives x and y; z comes from side-view parts at the same height.
+    def depth_from(parts, y_span):
+        spans = [_span(pts[:, 2]) for _, pts in parts if _overlap(_span(pts[:, 1]), y_span)]
+        ys = [_span(pts[:, 1]) for _, pts in parts if _overlap(_span(pts[:, 1]), y_span)]
+        if not spans:
+            return None, None
+        z = (min(s[0] for s in spans), max(s[1] for s in spans))
+        y = (min(s[0] for s in ys), max(s[1] for s in ys))
+        return z, _overlap(y_span, y) or y_span
+
     method = "front+right"
-    if not agree:
-        hit = ground("three_quarter")
-        if hit is None:
-            return {"ok": False, "error": f"the views disagree about {description!r}."}
-        hits["three_quarter"] = hit
-        method = "three_quarter"
-    centre = np.array([
-        hits["front"]["centre"][0],
-        float(np.median([h["centre"][1] for h in hits.values()])),
-        hits["right"]["centre"][2],
-    ])
-    radius_world = float(np.median([h["radius"] for h in hits.values()]))
-    norm_centre = (centre - lo) / extents
-    norm_radius = min(1.0, radius_world / float(np.max(extents)))
+    world_boxes = []
+    for _, pts in found["front"]:
+        x_span, y_span = _span(pts[:, 0]), _span(pts[:, 1])
+        z_span, y_both = depth_from(found["right"], y_span)
+        if z_span is None:
+            if "three_quarter" not in found:
+                boxes = _ground(run, views["three_quarter"], description)
+                found["three_quarter"] = [(b, p) for b, p in
+                                          ((b, _surface_points(views["three_quarter"], b)) for b in boxes)
+                                          if len(p) >= 3]
+            z_span, y_both = depth_from(found["three_quarter"], y_span)
+            method = "three_quarter" if z_span is not None else "front_only"
+            if z_span is None:
+                z_span, y_both = (float(lo[2]), float(hi[2])), y_span
+        world_boxes.append((np.array([x_span[0], y_both[0], z_span[0]]),
+                            np.array([x_span[1], y_both[1], z_span[1]])))
+
+    normalised = []
+    for box_lo, box_hi in world_boxes:
+        size = box_hi - box_lo
+        pad = np.maximum(BOX_PAD * size, 0.02 * extents)
+        n_lo = np.clip((box_lo - pad - lo) / extents, 0.0, 1.0)
+        n_hi = np.clip((box_hi + pad - lo) / extents, 0.0, 1.0)
+        n_hi = np.maximum(n_hi, n_lo + 1e-3)
+        normalised.append({"min": [round(float(v), 4) for v in n_lo],
+                           "max": [round(float(v), 4) for v in n_hi]})
+    union_lo = np.min([b["min"] for b in normalised], axis=0)
+    union_hi = np.max([b["max"] for b in normalised], axis=0)
+    centre = (union_lo + union_hi) / 2
+
+    region_id = len(run.regions) + 1
+    run.regions[region_id] = {"kind": "boxes", "boxes": normalised}
     record = {
         "description": description,
-        "centre_normalised": [round(float(v), 4) for v in norm_centre],
-        "radius_normalised": round(norm_radius, 4),
+        "id": region_id,
+        "boxes_normalised": normalised,
+        "centre_normalised": [round(float(v), 4) for v in centre],
         "method": method,
-        "boxes_1000": boxes,
+        "boxes_1000": {name: [box for box, _ in parts] for name, parts in found.items()},
     }
     run.located.append(record)
     if run.sheets is not None:
         run.sheets.mkdir(parents=True, exist_ok=True)
-        (run.sheets / f"locate_{len(run.located)}.json").write_text(json.dumps(record, indent=2))
-    return {"ok": True, "centre": [round(float(v), 4) for v in norm_centre],
-            "radius": round(norm_radius, 4), "method": method}
+        (run.sheets / f"locate_{region_id}.json").write_text(json.dumps(record, indent=2))
+    return {"ok": True, "region": {"kind": "located", "id": region_id}, "parts": len(normalised),
+            "method": method,
+            "next": f"Use region {{\"kind\": \"located\", \"id\": {region_id}}} for {description}."}
 
 
-def _execute(run: Run, name: str, arguments: dict) -> dict:
+# --- executing calls ---------------------------------------------------------------------------
+
+
+def _is_band(region: dict) -> bool:
+    try:
+        lo, hi = region["min"], region["max"]
+        return (lo[0] <= BAND_SLACK and lo[2] <= BAND_SLACK
+                and hi[0] >= 1 - BAND_SLACK and hi[2] >= 1 - BAND_SLACK)
+    except (KeyError, TypeError, IndexError):
+        return False
+
+
+def _resolve_region(run: Run, name: str, arguments: dict) -> tuple[dict | None, str | None]:
+    """Swap a located id for its boxes, and refuse a guessed region for a named part."""
+    region = arguments.get("region")
+    if not isinstance(region, dict):
+        return arguments, None
+    kind = region.get("kind")
+    if kind == "located" and "id" in region:
+        try:
+            spec = run.regions[int(region["id"])]
+        except (KeyError, TypeError, ValueError):
+            return None, f"region id {region.get('id')!r} is not known; call locate first."
+        return {**arguments, "region": spec}, None
+    if run.vision and run.pick is None and name in REGION_TOOLS:
+        if kind == "pick":
+            return None, "the user did not pick a point; call locate to find the part."
+        if kind == "box" and not _is_band(region):
+            return None, ("call locate first to find the part, then use the region it returns. "
+                          "A box region is only for a height band across the whole model "
+                          "(min x and z 0, max x and z 1).")
+    return arguments, None
+
+
+def _execute(run: Run, name: str, arguments: dict) -> tuple[dict, bool]:
+    """Run one call. Returns (payload for the model, whether it changed nothing new)."""
     if name == "locate":
         description = arguments.get("description")
         if not isinstance(description, str) or not description.strip():
-            return {"ok": False, "error": "locate needs a \"description\" string."}
-        return _locate(run, description.strip())
+            return {"ok": False, "error": "locate needs a \"description\" string."}, False
+        return _locate(run, description.strip()), False
+    if name == "describe" and run.describe_version == run.version:
+        return {"ok": True, "summary": run.describe_summary or "Unchanged since the last describe.",
+                "data": run.describe_data or run.source_desc,
+                "next": "Nothing has changed since the last describe. " + NUDGE}, True
+    key = (name, json.dumps(arguments, sort_keys=True))
+    if run.last_success == key and name != "describe":
+        return {"ok": False, "error": "That was already done and the model has not changed since. "
+                + NUDGE}, True
+    arguments, problem = _resolve_region(run, name, arguments)
+    if problem:
+        return {"ok": False, "error": problem}, False
     try:
         result = apply(name, run.current, **arguments)
     except OpError as exc:
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": str(exc)}, False
     except TypeError as exc:
-        return {"ok": False, "error": f"bad arguments for {name}: {exc}"}
-    if result.changed:
-        run.current = result.mesh
-        run.geometry_changed = True
-        if result.texture == "baked":
-            run.texture = "baked"
-        elif result.texture == "kept" and run.texture == "none":
-            run.texture = "kept"
-        run.untextured_area_pct = max(run.untextured_area_pct, result.untextured_area_pct)
+        return {"ok": False, "error": f"bad arguments for {name}: {exc}"}, False
     payload = {"ok": True, "summary": result.summary}
     if name == "describe":
         payload["data"] = result.data
-    if result.texture == "baked":
-        payload["texture"] = f"re-baked, {result.untextured_area_pct:.1f}% new plain colour"
-    return payload
+        run.describe_version, run.describe_summary = run.version, result.summary
+        run.describe_data = result.data
+        return payload, False
+    if result.changed:
+        run.current = result.mesh
+        run.version += 1
+        run.geometry_changed = True
+        run.last_success = key
+        run.summaries.append(result.summary)
+        if result.texture in ("baked", "patched"):
+            run.texture = result.texture if run.texture != "baked" else "baked"
+        elif result.texture == "kept" and run.texture == "none":
+            run.texture = "kept"
+        run.untextured_area_pct = max(run.untextured_area_pct, result.untextured_area_pct)
+        if result.texture == "patched":
+            payload["texture"] = f"kept; {result.untextured_area_pct:.1f}% new plain-colour surface"
+        elif result.texture == "baked":
+            payload["texture"] = f"re-baked, {result.untextured_area_pct:.1f}% new plain colour"
+        payload["next"] = NUDGE
+        if run.vision:
+            # The chat template attaches the image to the first user turn; it is always current.
+            payload["image"] = "The image now shows the model after this change."
+        return payload, False
+    return payload, True
 
 
 def _tool_loop(run: Run, messages: list) -> None:
+    tools = list(TOOLS) + ([LOCATE_TOOL] if run.vision else [])
     while True:
         if run.calls >= MAX_TOOL_CALLS:
             run.stop_reason = "max_tool_calls"
             return
-        images = _sheet_list(run) if run.vision else ()
-        reply = run.generator.generate(messages, tools=None, images=images)
+        images = [_current_sheet(run)] if run.vision else []
+        reply, seconds = _generate(run, messages, "loop", images=images, tools=tools)
         messages.append({"role": "assistant", "content": reply})
         items = parse_tool_calls(reply)
         if not items:
             run.note = _clean_reply(reply)
             run.stop_reason = "no_tool_call"
             return
-        record = {"reply": _clean_reply(reply), "calls": []}
+        record = {"reply": _clean_reply(reply), "raw_reply": reply, "generate_seconds": seconds,
+                  "calls": []}
         for item in items:
             if run.calls >= MAX_TOOL_CALLS:
                 run.stop_reason = "max_tool_calls"
                 break
-            run.calls += 1
             if "error" in item:
-                payload = {"ok": False, "error": item["error"]}
+                run.calls += 1
+                payload, idle = {"ok": False, "error": item["error"]}, False
                 record["calls"].append({"error": item["error"]})
             else:
-                payload = _execute(run, item["name"], item["arguments"])
+                payload, idle = _execute(run, item["name"], item["arguments"])
+                cached = item["name"] == "describe" and idle
+                if not cached:
+                    run.calls += 1
                 record["calls"].append({"name": item["name"], "arguments": item["arguments"],
                                         "ok": payload["ok"], "summary": payload.get("summary"),
-                                        "error": payload.get("error")})
+                                        "error": payload.get("error"), "counted": not cached})
+            run.idle = run.idle + 1 if idle else 0
             messages.append({"role": "tool", "content": json.dumps(payload)})
         run.rounds.append(record)
         if run.stop_reason == "max_tool_calls":
             return
+        if run.idle >= MAX_IDLE:
+            run.stop_reason = "repeating"
+            return
 
 
-def _sheet_list(run: Run):
-    if getattr(run, "_before_sheet", None) is None:
-        run._before_sheet = _sheet_images(run, run.original, "before")
-    current = contact_sheet(_views_tiles(run.current))
-    return [run._before_sheet, current]
+def _measured(desc: dict) -> dict:
+    return {k: desc.get(k) for k in ("size_mm", "faces", "watertight", "lowest_y_mm")}
 
 
-def _views_tiles(mesh):
-    views = render(mesh, list(VIEW_NAMES), size=GROUND_SIZE, shading="lit")
-    return views
-
-
-def _self_check(run: Run, messages: list, round_no: int) -> str:
-    before = run._before_sheet if getattr(run, "_before_sheet", None) else _sheet_images(
-        run, run.original, "before")
-    after = _sheet_images(run, run.current, f"after_{round_no}")
-    prompt = (f"Does the after image satisfy: {run.instruction}? "
-              "Reply YES, or NO: <what is wrong>.")
-    reply = run.generator.generate([{"role": "user", "content": prompt}], images=[before, after])
-    verdict = "YES" if reply.strip().upper().startswith("YES") else "NO"
+def _self_check(run: Run, round_no: int) -> str:
+    if run._before is None:
+        run._before = (run._sheet if run._sheet_version == 0 and run._sheet is not None
+                       else _sheet_of(run, run.original, "before"))
+    before = run._before
+    after = _sheet_of(run, run.current, f"after_{round_no}")
+    after_desc = apply("describe", run.current).data
+    prompt = (
+        f"The user asked: {run.instruction}\n"
+        f"Measured before: {json.dumps(_measured(run.source_desc))}\n"
+        f"Measured after: {json.dumps(_measured(after_desc))}\n"
+        f"Changes made: {'; '.join(run.summaries) or 'none'}\n"
+        "The first image shows the model before, the second after. Sizes and face counts above "
+        "are measured: trust them. Judge only what the pictures can show. Does the after model "
+        "satisfy the request? Reply YES, or NO: <what is wrong>."
+    )
+    reply, _ = _generate(run, [{"role": "user", "content": prompt}], f"self_check_{round_no}",
+                         images=[before, after])
+    verdict = _verdict(reply)
     run.self_check.append({"round": round_no, "verdict": verdict, "reason": reply.strip()})
     return verdict
+
+
+def _final_note(run: Run, messages: list) -> None:
+    if run.note.strip():
+        return
+    ask = messages + [{"role": "user", "content": "In one sentence, tell the user what you changed, "
+                                                  "or why nothing was changed. Do not call tools."}]
+    reply, _ = _generate(run, ask, "note")
+    run.note = _clean_reply(reply)
+    if not run.note:
+        run.note = " ".join(run.summaries) if run.summaries else "No change was made."
 
 
 def run_edit(*, source: Path, instruction: str, pick: dict | None, out: Path | None,
@@ -355,15 +578,19 @@ def run_edit(*, source: Path, instruction: str, pick: dict | None, out: Path | N
     ]
     _tool_loop(run, messages)
     if run.vision and run.geometry_changed:
-        verdict = _self_check(run, messages, 1)
-        if verdict == "NO" and run.stop_reason != "max_tool_calls" and MAX_SELF_CHECK_ROUNDS > 1:
+        verdict = _self_check(run, 1)
+        if verdict != "YES" and run.stop_reason == "no_tool_call" and MAX_SELF_CHECK_ROUNDS > 1:
+            version_before = run.version
             messages.append({"role": "user",
-                             "content": "The self-check says the change is not right: "
-                                        f"{run.self_check[-1]['reason']} Correct it with the tools."})
-            run.stop_reason = "no_tool_call"
+                             "content": f"A check of the result says: {run.self_check[-1]['reason']} "
+                                        "If that is right, correct it with the tools; if the "
+                                        "model already satisfies the request, reply with a "
+                                        "one-sentence note and no tool call."})
+            run.note = ""
             _tool_loop(run, messages)
-            if run.geometry_changed:
-                _self_check(run, messages, 2)
+            if run.version != version_before:
+                _self_check(run, 2)
+    _final_note(run, messages)
 
     status = "changed" if run.geometry_changed else "no_change"
     size_after = apply("describe", run.current).data["size_mm"]
@@ -383,6 +610,9 @@ def run_edit(*, source: Path, instruction: str, pick: dict | None, out: Path | N
         "size_mm_before": desc["size_mm"],
         "size_mm_after": size_after,
         "vision": vision,
+        "generations": run.generations,
+        "generate_seconds": round(sum(g["seconds"] for g in run.generations), 2),
+        "render_seconds": round(run.render_seconds, 2),
         "seconds": round(time.time() - started, 2),
         "peak_rss_gb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 ** 3, 2),
     }

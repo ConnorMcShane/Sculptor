@@ -91,7 +91,10 @@ def test_unknown_tool_name_is_sent_back_and_the_next_turn_succeeds(tmp_path, box
 
 
 def test_nine_calls_stop_at_eight_and_the_log_says_why(tmp_path, box_glb):
-    replies = [call("describe") for _ in range(9)] + ["never reached"]
+    # Distinct changes, so neither the repeat guard nor the describe cache ends the loop first.
+    replies = [call("rotate", axis="y", degrees=10 * (i + 1)) for i in range(7)]
+    replies.append(call("rotate", axis="y", degrees=80) + call("rotate", axis="y", degrees=90))
+    replies.append("Rotated it.")
     gen = ScriptedGenerator(replies)
     result, _, log = edit(tmp_path, box_glb, gen)
     assert result["stop_reason"] == "max_tool_calls"
@@ -99,6 +102,7 @@ def test_nine_calls_stop_at_eight_and_the_log_says_why(tmp_path, box_glb):
     logged = json.loads(log.read_text())
     assert logged["stop_reason"] == "max_tool_calls"
     assert sum(len(r["calls"]) for r in logged["rounds"]) == 8
+    assert logged["note"] == "Rotated it."  # the extra no-tool turn gives the note
 
 
 def test_reply_without_a_tool_call_is_no_change_and_writes_no_glb(tmp_path, box_glb):
@@ -117,7 +121,7 @@ def test_parse_tool_calls_handles_several_calls_and_errors():
 
 
 def _cube_glb(tmp_path):
-    cube = trimesh.creation.box(extents=(1, 1, 1))
+    cube = trimesh.creation.box(extents=(1, 1, 1)).subdivide().subdivide().subdivide()
     path = tmp_path / "cube.glb"
     save_glb(cube, path)
     return path
@@ -186,3 +190,165 @@ def test_vision_off_passes_no_images(tmp_path, box_glb):
     gen = ScriptedGenerator([call("describe"), "Described."])
     edit(tmp_path, box_glb, gen, vision=False)
     assert all(c["images"] == [] for c in gen.calls)
+
+
+def native(name, **arguments) -> str:
+    params = "".join(f"<parameter={k}>\n{json.dumps(v) if not isinstance(v, str) else v}\n</parameter>\n"
+                     for k, v in arguments.items())
+    return f"<tool_call>\n<function={name}>\n{params}</function>\n</tool_call>"
+
+
+def test_parse_native_qwen_format_coerces_values():
+    reply = native("set_size_mm", axis="y", size_mm=50) + native(
+        "smooth_region", region={"kind": "located", "id": 1}, strength=0.5)
+    items = parse_tool_calls(reply)
+    assert items[0] == {"name": "set_size_mm", "arguments": {"axis": "y", "size_mm": 50}}
+    assert items[1]["arguments"]["region"] == {"kind": "located", "id": 1}
+    assert items[1]["arguments"]["strength"] == 0.5
+
+
+def test_parse_json_several_objects_in_one_tag_and_a_missing_close_tag():
+    reply = ('<tool_call>{"name": "rotate", "arguments": {"axis": "y", "degrees": 90}}\n'
+             '{"name": "drop_to_floor", "arguments": {}}')
+    items = parse_tool_calls(reply)
+    assert [i["name"] for i in items] == ["rotate", "drop_to_floor"]
+
+
+def test_raw_replies_and_generate_times_are_logged(tmp_path, box_glb):
+    gen = ScriptedGenerator([native("set_size_mm", axis="y", size_mm=50), "Done."])
+    result, out, log = edit(tmp_path, box_glb, gen)
+    logged = json.loads(log.read_text())
+    assert "<function=set_size_mm>" in logged["rounds"][0]["raw_reply"]
+    assert logged["rounds"][0]["generate_seconds"] >= 0
+    assert [g["purpose"] for g in logged["generations"]] == ["loop", "loop"]
+    assert load_glb(out).extents[1] * 1000 == pytest.approx(50, abs=0.01)
+
+
+def test_tools_are_passed_natively_and_results_come_back_as_tool_messages(tmp_path, box_glb):
+    seen = {}
+
+    class Recording(ScriptedGenerator):
+        def generate(self, messages, tools=None, images=()):
+            seen.setdefault("tools", tools)
+            return super().generate(messages, tools, images)
+
+    gen = Recording([call("set_size_mm", axis="y", size_mm=50), "Done."])
+    edit(tmp_path, box_glb, gen)
+    assert "set_size_mm" in [t["name"] for t in seen["tools"]]
+    assert gen.calls[1]["messages"][-1]["role"] == "tool"
+
+
+def test_a_describe_answered_from_cache_is_not_counted(tmp_path, box_glb):
+    gen = ScriptedGenerator([call("describe"), call("set_size_mm", axis="y", size_mm=50), "Done."])
+    result, _, log = edit(tmp_path, box_glb, gen)
+    assert result["tool_calls_used"] == 1
+    assert json.loads(log.read_text())["rounds"][0]["calls"][0]["counted"] is False
+
+
+def test_a_repeated_change_is_refused_and_two_idle_calls_stop_the_loop(tmp_path, box_glb):
+    gen = ScriptedGenerator([
+        call("set_size_mm", axis="y", size_mm=50),
+        call("describe"),                           # real: the model changed
+        call("describe"),                           # cached: idle 1
+        call("set_size_mm", axis="y", size_mm=50),  # a repeat: idle 2, the loop stops
+        "Made it 50 mm tall.",                      # the note turn
+    ])
+    result, out, _ = edit(tmp_path, box_glb, gen)
+    refused = json.loads([m for m in gen.calls[4]["messages"] if m["role"] == "tool"][-1]["content"])
+    assert refused["ok"] is False and "already done" in refused["error"]
+    assert result["stop_reason"] == "repeating"
+    assert result["note"] == "Made it 50 mm tall."
+    assert load_glb(out).extents[1] * 1000 == pytest.approx(50, abs=0.01)
+
+
+def test_an_empty_note_falls_back_to_the_tool_summaries(tmp_path, box_glb):
+    gen = ScriptedGenerator([call("set_size_mm", axis="y", size_mm=50), "", ""])
+    result, _, _ = edit(tmp_path, box_glb, gen)
+    assert result["status"] == "changed"
+    assert "50" in result["note"]
+
+
+def test_a_guessed_box_for_a_named_part_is_refused_until_locate(tmp_path, box_glb):
+    gen = ScriptedGenerator([
+        call("smooth_region", region={"kind": "box", "min": [0.3, 0.7, 0.3], "max": [0.7, 1, 0.7]},
+             strength=0.5),
+        "I need to locate the head first.",
+    ])
+    result, _, log = edit(tmp_path, box_glb, gen, instruction="smooth the head", vision=True)
+    payload = json.loads([m for m in gen.calls[1]["messages"] if m["role"] == "tool"][0]["content"])
+    assert payload["ok"] is False and "locate" in payload["error"]
+    assert result["status"] == "no_change"
+
+
+def test_a_height_band_box_is_allowed_without_locate(tmp_path, box_glb):
+    gen = ScriptedGenerator([
+        call("scale_region", region={"kind": "box", "min": [0, 0, 0], "max": [1, 0.2, 1]},
+             factor=1.2),
+        "Widened the bottom.", "YES",
+    ])
+    result, _, _ = edit(tmp_path, box_glb, gen, instruction="widen the bottom 20%", vision=True)
+    assert result["status"] == "changed"
+
+
+def test_locate_returns_a_region_id_that_region_tools_accept(tmp_path):
+    source = _cube_glb(tmp_path)
+    gen = ScriptedGenerator([
+        call("locate", description="the top"),
+        "[[300, 150, 700, 400]]",  # front
+        "[[300, 150, 700, 400]]",  # right
+        call("scale_region", region={"kind": "located", "id": 1}, factor=0.8),
+        "Shrunk the top.", "YES",
+    ])
+    result, _, _ = edit(tmp_path, source, gen, instruction="make the top smaller", vision=True)
+    payload = json.loads([m for m in gen.calls[3]["messages"] if m["role"] == "tool"][0]["content"])
+    assert payload["region"] == {"kind": "located", "id": 1}
+    assert result["status"] == "changed"
+    box = result["located"][0]["boxes_normalised"][0]
+    assert box["min"][1] > 0.4  # the top part only, not the whole cube
+
+
+def test_locate_finds_two_instances_as_two_boxes(tmp_path):
+    source = _cube_glb(tmp_path)
+    gen = ScriptedGenerator([
+        call("locate", description="the corners"),
+        "[[250, 250, 400, 400], [600, 250, 750, 400]]",  # front: two parts side by side
+        "[[300, 250, 700, 400]]",                         # right: one band at that height
+        "Found both.",
+    ])
+    result, _, _ = edit(tmp_path, source, gen, instruction="find the corners", vision=True)
+    boxes = result["located"][0]["boxes_normalised"]
+    assert len(boxes) == 2
+    left, right = sorted(boxes, key=lambda b: b["min"][0])
+    assert left["max"][0] < right["min"][0]  # two separate parts, not one box over both
+
+
+def test_an_unknown_region_id_is_sent_back(tmp_path, box_glb):
+    gen = ScriptedGenerator([
+        call("smooth_region", region={"kind": "located", "id": 7}, strength=0.5),
+        "Sorry.",
+    ])
+    edit(tmp_path, box_glb, gen, vision=True)
+    payload = json.loads([m for m in gen.calls[1]["messages"] if m["role"] == "tool"][0]["content"])
+    assert payload["ok"] is False and "not known" in payload["error"]
+
+
+def test_the_self_check_prompt_carries_measured_numbers(tmp_path, box_glb):
+    gen = ScriptedGenerator([call("set_size_mm", axis="y", size_mm=50), "Done.", "YES"])
+    edit(tmp_path, box_glb, gen, vision=True)
+    prompt = gen.calls[-1]["messages"][-1]["content"]
+    assert "Measured before" in prompt and "Measured after" in prompt and "50" in prompt
+    assert len(gen.calls[-1]["images"]) == 2
+
+
+def test_one_contact_sheet_per_loop_turn(tmp_path, box_glb):
+    gen = ScriptedGenerator([call("set_size_mm", axis="y", size_mm=50), "Done.", "YES"])
+    edit(tmp_path, box_glb, gen, vision=True)
+    assert [len(c["images"]) for c in gen.calls[:2]] == [1, 1]
+    assert (tmp_path / "sheets" / "before_sheet.png").exists()
+
+
+def test_the_verdict_reads_only_the_first_word():
+    from agent.run_edit import _verdict
+    assert _verdict("YES, it is 50 mm.") == "YES"
+    assert _verdict("No: too tall") == "NO"
+    assert _verdict("It looks like YES") == "UNCLEAR"

@@ -4,6 +4,10 @@ This is the method approved in docs/plans/03-local-image-and-llm-edit.md (Design
 decimate or edit, xatlas re-unwrap, rasterise the atlas on the GPU so every covered texel
 knows its 3D position, then take the colour from the closest point on the original surface.
 Points that are not on the original surface (new plinths, caps) get a fill colour.
+
+Since plan 04 this is only the fallback for models that cannot be made a closed solid with their
+UVs; topology ops normally keep and patch the texture (solid.py). UVs follow trimesh's
+convention: v = 0 is the bottom row of the image.
 """
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ from trimesh.visual.material import PBRMaterial
 from trimesh.visual.texture import TextureVisuals
 
 from .core import has_texture
+from .solid import uv_cols, uv_rows
 
 BAKE_SIZE = 1024
 TOLERANCE = 0.005  # fraction of the original bounding-box diagonal
@@ -52,8 +57,7 @@ def default_fill(source: trimesh.Trimesh, uv: np.ndarray, image: np.ndarray) -> 
     y = source.vertices[:, 1]
     low = y <= np.percentile(y, LOW_FRACTION * 100)
     h, w = image.shape[:2]
-    px = np.clip((uv[low] * [w - 1, h - 1]).astype(int), 0, [w - 1, h - 1])
-    return np.median(image[px[:, 1], px[:, 0], :3], axis=0)
+    return np.median(image[uv_rows(uv[low], h), uv_cols(uv[low], w), :3], axis=0)
 
 
 def _rasterise(pos: np.ndarray, uvs: np.ndarray, faces: np.ndarray, size: int):
@@ -158,9 +162,7 @@ def _sample(source, source_uv, image, pts, tol, floor_y):
     b /= b.sum(1, keepdims=True) + 1e-30
     uv_src = np.einsum("fi,fij->fj", b, cuv)
     h, w_px = image.shape[:2]
-    px = np.clip((uv_src[:, 0] * w_px).astype(int), 0, w_px - 1)
-    py = np.clip((uv_src[:, 1] * h).astype(int), 0, h - 1)
-    return image[py, px, :3].astype(np.float64), on
+    return image[uv_rows(uv_src, h), uv_cols(uv_src, w_px), :3].astype(np.float64), on
 
 
 def _unwrap(new: trimesh.Trimesh):
@@ -220,7 +222,9 @@ def rebake(
         _, (ii, jj) = ndimage.distance_transform_edt(~covered, return_indices=True)
         bake = bake[ii, jj]
     rgba = np.dstack([np.clip(np.rint(bake), 0, 255), np.full((size, size), 255.0)])
-    picture = Image.fromarray(rgba.astype(np.uint8), "RGBA")
+    # The raster's row r holds v = r / size (GL rows start at the bottom). In the image, v = 0
+    # is the bottom row (trimesh and glTF), so flip before saving.
+    picture = Image.fromarray(np.flipud(rgba).astype(np.uint8), "RGBA")
 
     out = trimesh.Trimesh(vertices=pos, faces=atlas_faces, process=False)
     out.visual = TextureVisuals(

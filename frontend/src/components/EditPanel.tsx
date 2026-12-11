@@ -26,8 +26,11 @@ function sizeLine(version: EditVersion): string | null {
 }
 
 function textureBadge(version: EditVersion): string | null {
-  if (version.texture !== 'baked') return null
-  return `texture re-baked, ${version.untextured_area_pct.toFixed(0)}% plain colour`
+  const plain = version.untextured_area_pct < 1 && version.untextured_area_pct > 0
+    ? '<1' : version.untextured_area_pct.toFixed(0)
+  if (version.texture === 'patched') return `texture kept, ${plain}% new plain colour`
+  if (version.texture === 'baked') return `texture re-baked, ${plain}% plain colour`
+  return null
 }
 
 function VersionRow({

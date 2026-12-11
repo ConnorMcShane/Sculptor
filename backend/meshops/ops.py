@@ -1,6 +1,8 @@
 """The mesh operations. Each takes a trimesh mesh plus keyword parameters and returns an OpResult.
 
-Topology-changing operations go through rebake(), so callers never handle textures.
+Topology-changing operations run on manifold3d solids that carry the UVs (solid.py), so the
+texture is kept and new surfaces are patched with a plain colour. rebake() is the fallback for a
+model that cannot be made a solid with its UVs.
 Operations that keep vertex order (scale, rotate, smooth) keep the UVs untouched.
 Y is up everywhere.
 """
@@ -10,10 +12,8 @@ import numpy as np
 import trimesh
 from scipy import sparse
 from scipy.spatial import cKDTree
-from trimesh.visual.color import ColorVisuals
-from trimesh.visual.texture import TextureVisuals
 
-from . import regions
+from . import regions, solid
 from .core import (
     MM,
     AXES,
@@ -25,24 +25,12 @@ from .core import (
     require_choice,
     require_number,
 )
-from .texture import closest_on, rebake
+from .texture import rebake
 
 UP = 1
 
 
 # --- helpers ---------------------------------------------------------------
-
-def _geometry(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
-    """Plain geometry with merged vertices and no UVs, for topology work."""
-    g = trimesh.Trimesh(
-        vertices=np.asarray(mesh.vertices, dtype=np.float64),
-        faces=np.asarray(mesh.faces, dtype=np.int64),
-        process=True,
-    )
-    g.update_faces(g.nondegenerate_faces())
-    g.remove_unreferenced_vertices()
-    return g
-
 
 def _finish(old: trimesh.Trimesh, new: trimesh.Trimesh, summary: str, fill=None) -> OpResult:
     if has_texture(old):
@@ -97,14 +85,17 @@ def _neighbour_matrix(n: int, faces: np.ndarray) -> sparse.csr_matrix:
 
 def describe(mesh: trimesh.Trimesh) -> OpResult:
     size = mesh.extents * MM
-    watertight = bool(mesh.is_watertight)
-    volume_cm3 = float(mesh.volume) * 1e6 if watertight else None
+    report = solid.watertight_report(mesh)
+    watertight = report["watertight"]
+    volume_cm3 = float(abs(mesh.volume)) * 1e6 if watertight else None
     symmetry = {name: round(_symmetry(mesh, AXES[name]), 4) for name in ("x", "y", "z")}
     data = {
         "size_mm": {"x": round(float(size[0]), 2), "y": round(float(size[1]), 2),
                     "z": round(float(size[2]), 2)},
         "faces": int(len(mesh.faces)),
         "watertight": watertight,
+        "open_edges": report["open_edges"],
+        "touching_edges": report["touching_edges"],
         "volume_cm3": None if volume_cm3 is None else round(volume_cm3, 2),
         "lowest_y_mm": round(float(mesh.bounds[0][UP]) * MM, 2),
         "symmetry": symmetry,
@@ -180,28 +171,48 @@ def smooth_region(mesh: trimesh.Trimesh, region, strength: float = 0.5, iteratio
 
 
 def scale_region(mesh: trimesh.Trimesh, region, factor: float) -> OpResult:
-    w = regions.weights(mesh, region)
+    pieces = regions.parts(mesh, region)
     f = require_number("factor", factor, 0.5, 2.0)
-    centre = (np.asarray(mesh.vertices) * w[:, None]).sum(axis=0) / w.sum()
-    v = np.asarray(mesh.vertices, dtype=np.float64)
-    v = centre + (v - centre) * (1.0 + (f - 1.0) * w[:, None])
+    v = np.asarray(mesh.vertices, dtype=np.float64).copy()
+    for w in pieces:  # each part (such as each wing) scales about its own centre
+        centre = (v * w[:, None]).sum(axis=0) / w.sum()
+        v = centre + (v - centre) * (1.0 + (f - 1.0) * w[:, None])
     out = mesh.copy()
     out.vertices = v
-    return _kept(mesh, out, f"Scaled a region by {f:g}.")
+    label = f"{len(pieces)} parts" if len(pieces) > 1 else "a region"
+    return _kept(mesh, out, f"Scaled {label} by {f:g}.")
 
 
-# --- topology changes (texture is rebaked) ----------------------------------
+# --- topology changes (solids; texture kept and patched) ----------------------------------
+#
+# Each op runs on the model as a manifold3d solid with its UVs carried along (see solid.py).
+# Surviving faces keep their texture exactly; new faces are a plain fill colour. If the model
+# cannot be made a solid with its UVs, the op runs on plain geometry and the texture is re-baked.
+
+
+def _solid_op(mesh: trimesh.Trimesh, build, summary: str, fill=None) -> OpResult:
+    try:
+        sol = solid.to_solid(mesh)
+    except OpError:
+        sol = solid.geometry_solid(mesh)  # raises OpError if it cannot be closed
+    result = build(sol.manifold)
+    patched = solid.from_solid(mesh, sol, result, fill=fill)
+    if patched.textured:
+        return OpResult(mesh=patched.mesh, summary=summary, texture="patched",
+                        untextured_area_pct=patched.untextured_area_pct)
+    return _finish(mesh, patched.mesh, summary, fill=fill)
+
+
+def _lowest(mesh: trimesh.Trimesh) -> float:
+    return float(mesh.bounds[0][UP])
+
 
 def flatten_base(mesh: trimesh.Trimesh, cut_mm: float) -> OpResult:
     height_mm = float(mesh.extents[UP]) * MM
     cut = require_number("cut_mm", cut_mm, 0.1, max(0.1, height_mm * 0.9))
-    g = _geometry(mesh)
-    origin = np.array([0.0, float(g.bounds[0][UP]) + _mm(cut), 0.0])
-    normal = np.array([0.0, 1.0, 0.0])
-    sliced = trimesh.intersections.slice_mesh_plane(g, plane_normal=normal, plane_origin=origin, cap=True)
-    if len(sliced.faces) == 0:
-        raise OpError("the cut removes the whole model; use a smaller cut_mm.")
-    return _finish(mesh, sliced, f"Cut {cut:g} mm off the bottom and capped it, so the model stands.")
+    level = _lowest(mesh) + _mm(cut)
+    return _solid_op(mesh, lambda m: m.trim_by_plane((0.0, 1.0, 0.0), level),
+                     f"Cut {cut:g} mm off the bottom and capped it, so the model stands.")
 
 
 def add_base(mesh: trimesh.Trimesh, shape: str, height_mm: float, margin_mm: float = 2,
@@ -216,30 +227,17 @@ def add_base(mesh: trimesh.Trimesh, shape: str, height_mm: float, margin_mm: flo
     ex, ez = float(mesh.extents[0]), float(mesh.extents[2])
     bottom = float(lo[UP]) - _mm(height)
     top = float(lo[UP]) + overlap
-    base_h = top - bottom
     if shape == "round":
-        radius = max(ex, ez) / 2 + _mm(margin)
-        base = trimesh.creation.cylinder(radius=radius, height=base_h, sections=96)
-        base.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
+        width = max(ex, ez) + 2 * _mm(margin)
+        base = solid.primitive_solid("cylinder", np.array([width, top - bottom, width]))
     else:
-        base = trimesh.creation.box(extents=(ex + 2 * _mm(margin), base_h, ez + 2 * _mm(margin)))
-    base.apply_translation([cx, (bottom + top) / 2, cz])
-    g = _geometry(mesh)
-    united = trimesh.boolean.union([g, base], engine="manifold")
-    if len(united.faces) == 0:
-        raise OpError("the base could not be joined to the model.")
-    united = trimesh.Trimesh(vertices=united.vertices, faces=united.faces, process=True)
+        base = solid.primitive_solid(
+            "box", np.array([ex + 2 * _mm(margin), top - bottom, ez + 2 * _mm(margin)]))
+    base = base.translate((cx, (bottom + top) / 2, cz))
     summary = f"Added a {shape} base {height:g} mm tall with a {margin:g} mm margin."
-    if has_texture(mesh):
-        return _finish(mesh, united, summary + (f" New surface is {colour}." if fill is not None else ""),
-                       fill=fill)
-    if fill is not None:
-        centroids = united.triangles_center
-        colours = np.tile(np.array([0.78, 0.74, 0.70, 1.0]), (len(united.faces), 1))
-        below = centroids[:, UP] < float(lo[UP]) - 1e-9
-        colours[below] = np.array([*fill, 255]) / 255.0
-        united.visual = ColorVisuals(mesh=united, face_colors=(colours * 255).astype(np.uint8))
-    return _finish(mesh, united, summary)
+    if colour is not None:
+        summary += f" New surface is {colour}."
+    return _solid_op(mesh, lambda m: m + base, summary, fill=fill)
 
 
 def mirror(mesh: trimesh.Trimesh, axis: str, keep: str) -> OpResult:
@@ -247,50 +245,21 @@ def mirror(mesh: trimesh.Trimesh, axis: str, keep: str) -> OpResult:
     keep = require_choice("keep", keep, ("positive", "negative"))
     sign = 1.0 if keep == "positive" else -1.0
     centre = float((mesh.bounds[0][ax] + mesh.bounds[1][ax]) / 2)
-    g = _geometry(mesh)
-    normal = np.zeros(3)
+    normal = [0.0, 0.0, 0.0]
     normal[ax] = sign
-    origin = np.zeros(3)
-    origin[ax] = centre
-    half = trimesh.intersections.slice_mesh_plane(g, plane_normal=normal, plane_origin=origin, cap=True)
-    if len(half.faces) == 0:
-        raise OpError("the mirror plane leaves nothing to keep.")
+    unit = [0.0, 0.0, 0.0]
+    unit[ax] = 1.0
+    shift = [0.0, 0.0, 0.0]
+    shift[ax] = 2.0 * centre
 
-    def reflect(m: trimesh.Trimesh) -> trimesh.Trimesh:
-        v = np.asarray(m.vertices, dtype=np.float64).copy()
-        v[:, ax] = 2 * centre - v[:, ax]
-        return trimesh.Trimesh(vertices=v, faces=np.asarray(m.faces)[:, [0, 2, 1]], process=False)
+    def build(m):
+        half = m.trim_by_plane(tuple(normal), sign * centre)
+        if half.is_empty():
+            raise OpError("the mirror plane leaves nothing to keep.")
+        # Reflect through the plane x[ax] = centre: mirror through 0, then move by 2 * centre.
+        return half + half.mirror(tuple(unit)).translate(tuple(shift))
 
-    reflected = reflect(half)
-    joined = trimesh.Trimesh(
-        vertices=np.vstack([half.vertices, reflected.vertices]),
-        faces=np.vstack([half.faces, reflected.faces + len(half.vertices)]),
-        process=True,
-    )
-    summary = f"Mirrored the {keep} side across the {'xyz'[ax]} centre plane."
-    if not has_texture(mesh):
-        return _finish(mesh, joined, summary)
-    # The source is the kept side of the original plus its reflection, so each mirrored point
-    # takes the colour of the kept point it copies. Only the kept side is used: a symmetric
-    # model's other side coincides with the reflection, and the closest point would then be a
-    # tie between two different colours.
-    old_uv = np.asarray(mesh.visual.uv, dtype=np.float64)
-    src_v = np.asarray(mesh.vertices, dtype=np.float64)
-    src_f = np.asarray(mesh.faces, dtype=np.int64)
-    tri_centres = src_v[src_f].mean(axis=1)
-    kept_f = src_f[(tri_centres[:, ax] - centre) * sign >= 0]
-    mirror_v = src_v.copy()
-    mirror_v[:, ax] = 2 * centre - src_v[:, ax]
-    source = trimesh.Trimesh(
-        vertices=np.vstack([src_v, mirror_v]),
-        faces=np.vstack([kept_f, kept_f[:, [0, 2, 1]] + len(src_v)]),
-        process=False,
-    )
-    source.visual = TextureVisuals(
-        uv=np.vstack([old_uv, old_uv]), material=mesh.visual.material
-    )
-    baked, pct = rebake(source, joined)
-    return OpResult(mesh=baked, summary=summary, texture="baked", untextured_area_pct=pct)
+    return _solid_op(mesh, build, f"Mirrored the {keep} side across the {'xyz'[ax]} centre plane.")
 
 
 def boolean_primitive(mesh: trimesh.Trimesh, op: str, shape: str, centre, size_mm) -> OpResult:
@@ -305,28 +274,60 @@ def boolean_primitive(mesh: trimesh.Trimesh, op: str, shape: str, centre, size_m
         dims = regions._vec3("size_mm", size_mm)
     if np.any(dims < 1) or np.any(dims > 5000):
         raise OpError("size_mm must be between 1 and 5000 mm on every axis.")
-    d = dims / MM
-    if shape == "sphere":
-        prim = trimesh.creation.icosphere(subdivisions=4, radius=1.0)
-        prim.apply_scale(d / 2)
-    elif shape == "box":
-        prim = trimesh.creation.box(extents=d)
-    else:
-        prim = trimesh.creation.cylinder(radius=d[0] / 2, height=d[1], sections=96)
-        prim.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
     lo, hi = mesh.bounds
     point = lo + c * (hi - lo)
-    prim.apply_translation(point)
-    g = _geometry(mesh)
-    if op == "subtract":
-        result = trimesh.boolean.difference([g, prim], engine="manifold")
-    else:
-        result = trimesh.boolean.union([g, prim], engine="manifold")
-    if len(result.faces) == 0:
-        raise OpError("the boolean removed the whole model; use a smaller shape.")
-    result = trimesh.Trimesh(vertices=result.vertices, faces=result.faces, process=True)
-    return _finish(mesh, result, f"{'Subtracted' if op == 'subtract' else 'Added'} a {shape} "
-                                 f"({dims[0]:g} x {dims[1]:g} x {dims[2]:g} mm).")
+    prim = solid.primitive_solid(shape, dims / MM).translate(tuple(float(v) for v in point))
+
+    def build(m):
+        result = m - prim if op == "subtract" else m + prim
+        if result.is_empty():
+            raise OpError("the boolean removed the whole model; use a smaller shape.")
+        return result
+
+    return _solid_op(mesh, build, f"{'Subtracted' if op == 'subtract' else 'Added'} a {shape} "
+                                  f"({dims[0]:g} x {dims[1]:g} x {dims[2]:g} mm).")
+
+
+SIMPLIFY_MAX_TOLERANCE = 0.02  # fraction of the diagonal: the surface never moves further
+SIMPLIFY_ACCEPT = 0.85  # a result between this fraction of the target and the target is good
+SIMPLIFY_STEPS = 8
+
+
+def _simplify_to(m, target: int, diag: float):
+    """manifold3d simplify, searching its tolerance for a face count just under the target.
+
+    Face count falls roughly as a power of the tolerance, so each step interpolates in log-log
+    space between the closest results above and below the target.
+    """
+    lo_tol, lo_n = 1e-7 * diag, m.num_tri()  # tiny tolerance: about the input count
+    hi_tol, hi_n = SIMPLIFY_MAX_TOLERANCE * diag, None
+    best = None
+    tol = 1e-3 * diag
+    for _ in range(SIMPLIFY_STEPS):
+        result = m.simplify(tol)
+        n = result.num_tri()
+        if n <= target:
+            if best is None or n > best.num_tri():
+                best = result
+            if n >= SIMPLIFY_ACCEPT * target:
+                break
+            hi_tol, hi_n = tol, n
+        else:
+            lo_tol, lo_n = tol, n
+        if hi_n is None:
+            tol = min(tol * 4.0, hi_tol)
+            if tol >= SIMPLIFY_MAX_TOLERANCE * diag and lo_tol >= tol:
+                break
+        else:
+            goal = 0.95 * target
+            span = np.log(hi_n) - np.log(lo_n)
+            frac = (np.log(goal) - np.log(lo_n)) / span if span != 0 else 0.5
+            frac = float(np.clip(frac, 0.1, 0.9))
+            tol = float(np.exp(np.log(lo_tol) + frac * (np.log(hi_tol) - np.log(lo_tol))))
+    if best is None:
+        raise OpError(f"The model could not be reduced to {target} faces without moving the "
+                      "surface too far. Try a larger target.")
+    return best
 
 
 def simplify(mesh: trimesh.Trimesh, target_faces: int) -> OpResult:
@@ -334,39 +335,23 @@ def simplify(mesh: trimesh.Trimesh, target_faces: int) -> OpResult:
     if target >= len(mesh.faces):
         return OpResult(mesh=mesh, summary=f"Already at or below {target} faces.",
                         texture="kept" if has_texture(mesh) else "none", changed=False)
-    g = _geometry(mesh)
-    reduced = g.simplify_quadric_decimation(face_count=target)
-    # The decimator can stall or drift at extreme ratios. Refuse rather than return a damaged
-    # model: the result must reach the target and stay within 2% of the diagonal of the surface.
-    if len(reduced.faces) > target * 1.05:
-        raise OpError(f"The model could not be reduced to {target} faces; the closest was "
-                      f"{len(reduced.faces)}. Try a larger target.")
-    diag = float(np.linalg.norm(g.extents))
-    _, drift, _ = closest_on(g, np.asarray(reduced.vertices))
-    if len(drift) and float(drift.max()) > 0.02 * diag:
-        raise OpError(f"Reducing to {target} faces would move the surface too far. "
-                      "Try a larger target.")
-    return _finish(mesh, reduced, f"Reduced the mesh to {len(reduced.faces)} faces.")
+    diag = float(np.linalg.norm(mesh.extents))
+    result = _solid_op(mesh, lambda m: _simplify_to(m, target, diag), "")
+    result.summary = f"Reduced the mesh to {len(result.mesh.faces)} faces."
+    return result
 
 
 def repair(mesh: trimesh.Trimesh) -> OpResult:
-    g = _geometry(mesh)
-    before_watertight = bool(g.is_watertight)
-    before_winding = bool(g.is_winding_consistent)
-    before_faces = len(g.faces)
-    trimesh.repair.fix_winding(g)
-    trimesh.repair.fix_normals(g)
-    trimesh.repair.fill_holes(g)
-    after_watertight = bool(g.is_watertight)
-    after_winding = bool(g.is_winding_consistent)
-    if before_watertight == after_watertight and before_winding == after_winding and \
-            len(g.faces) == before_faces:
-        return OpResult(mesh=mesh, summary="Nothing to repair.",
+    before = solid.watertight_report(mesh)
+    if before["watertight"]:
+        return OpResult(mesh=mesh, summary="Nothing to repair: the model is already a closed solid.",
                         texture="kept" if has_texture(mesh) else "none", changed=False)
-    summary = (f"Watertight {before_watertight} -> {after_watertight}; "
-               f"winding consistent {before_winding} -> {after_winding}; "
-               f"faces {before_faces} -> {len(g.faces)}.")
-    return _finish(mesh, g, summary)
+    result = _solid_op(mesh, lambda m: m, "")
+    after = solid.watertight_report(result.mesh)
+    result.summary = (f"Made the model a closed solid: open edges {before['open_edges']} -> "
+                      f"{after['open_edges']}, watertight {before['watertight']} -> "
+                      f"{after['watertight']}.")
+    return result
 
 
 # --- dispatch ----------------------------------------------------------------

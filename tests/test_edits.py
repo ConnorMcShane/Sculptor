@@ -1,6 +1,7 @@
 """Step 6 of plan 03: edit jobs and versions (backend). A fake run_edit script runs as a real
 process: it scales the GLB, writes a log like the real runner, and records its source."""
 import json
+import os
 import sys
 import time
 import uuid
@@ -157,6 +158,12 @@ def test_accept_copies_v002_byte_for_byte_and_keeps_a_backup_and_drops_the_stl(e
     assert response.status_code == 200, response.text
     assert (directory / "model.glb").read_bytes() == (directory / "edits" / "v002.glb").read_bytes()
     assert (directory / "model_before_edit.glb").read_bytes() == before
+    # The fake runner doubles the model per edit, and v002 starts from v001: four times as tall.
+    sys.path.insert(0, str(Path(main.__file__).parent))
+    from meshops import apply, load_glb
+    height = lambda path: apply("describe", load_glb(path)).data["size_mm"]["y"]  # noqa: E731
+    assert height(directory / "model.glb") == pytest.approx(4 * height(directory / "model_before_edit.glb"),
+                                                            rel=1e-6)
     assert not (directory / "model.stl").exists()
     assert response.json()["has_model"] is True
 
@@ -265,3 +272,43 @@ def test_edit_store_source_skips_failed_versions(tmp_path):
     edit_store.write_version(job_dir, 2, {"number": 2, "status": "failed"}, None)
     assert edit_store.source_for(job_dir, 3, base) == edit_store.version_glb(job_dir, 1)
     assert edit_store.source_for(job_dir, 1, base) == base
+
+
+# --- plan 04, Step D: runner time limit and shutdown cleanup ---------------------------------
+
+def _pid_alive(pid) -> bool:
+    if not isinstance(pid, int):
+        return False
+    try:
+        os.killpg(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):  # EPERM: only an exited, unreaped leader
+        return False
+
+
+def test_an_edit_that_runs_too_long_is_stopped_and_fails(env, monkeypatch):
+    monkeypatch.setattr(main, "EDIT_TIMEOUT_S", 1.0)
+    monkeypatch.setenv("FAKE_EDIT_SLEEP", "30")
+    parent = make_parent(env)
+    job = make_edit(env, parent)
+    assert _wait_for(lambda: isinstance(env.manager.jobs[job].get("pid"), int), timeout=10)
+    pid = env.manager.jobs[job]["pid"]
+    assert wait_status(env, job, "failed", timeout=15)
+    assert "took too long" in env.manager.jobs[job]["error"]
+    assert _wait_for(lambda: not _pid_alive(pid), timeout=10)
+    versions = env.client.get(f"/api/jobs/{parent}/edits").json()["versions"]
+    assert versions[0]["status"] == "failed" and "took too long" in versions[0]["error"]
+
+
+def test_shutdown_stops_running_edit_runners(env, monkeypatch):
+    monkeypatch.setenv("FAKE_EDIT_SLEEP", "30")
+    parent = make_parent(env)
+    job = make_edit(env, parent)
+    assert _wait_for(lambda: isinstance(env.manager.jobs[job].get("pid"), int)
+                     and env.manager.jobs[job]["status"] == "running", timeout=10)
+    pid = env.manager.jobs[job]["pid"]
+    assert _pid_alive(pid)
+    env.manager.stop_edits()
+    assert _wait_for(lambda: not _pid_alive(pid), timeout=10)
+    assert env.manager.jobs[job]["status"] == "failed"
+    assert "server stopped" in env.manager.jobs[job]["error"]

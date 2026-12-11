@@ -9,11 +9,28 @@ AXIS = {"type": "string", "enum": ["x", "y", "z"]}
 AXIS_OR_LONGEST = {"type": "string", "enum": ["x", "y", "z", "longest"]}
 REGION = {
     "description": (
-        "Where to apply the change, in normalised bounding-box coordinates (0 to 1 on each axis). "
-        "Use kind box with min and max, or kind pick (or located) with centre and radius "
-        "(radius is a fraction of the largest extent)."
+        "Where to apply the change. For a named part, call locate first and pass the region it "
+        "returns: {\"kind\": \"located\", \"id\": N}. For the area the user picked, use "
+        "{\"kind\": \"pick\", \"centre\": [...], \"radius\": r} as given. A box "
+        "{\"kind\": \"box\", \"min\": [x, y, z], \"max\": [x, y, z]} in normalised "
+        "coordinates (0 to 1 on each axis, y is up) is only for a height band across the whole "
+        "model, such as the bottom 10% (min [0, 0, 0], max [1, 0.1, 1])."
     ),
     "oneOf": [
+        {
+            "type": "object",
+            "properties": {"kind": {"const": "located"}, "id": {"type": "integer", "minimum": 1}},
+            "required": ["kind", "id"],
+        },
+        {
+            "type": "object",
+            "properties": {
+                "kind": {"const": "pick"},
+                "centre": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "radius": {"type": "number", "minimum": 0.001, "maximum": 1},
+            },
+            "required": ["kind", "centre", "radius"],
+        },
         {
             "type": "object",
             "properties": {
@@ -23,15 +40,6 @@ REGION = {
             },
             "required": ["kind", "min", "max"],
         },
-        {
-            "type": "object",
-            "properties": {
-                "kind": {"enum": ["pick", "located"]},
-                "centre": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
-                "radius": {"type": "number", "minimum": 0.001, "maximum": 1},
-            },
-            "required": ["kind", "centre", "radius"],
-        },
     ],
 }
 
@@ -39,12 +47,16 @@ TOOLS = [
     {
         "name": "describe",
         "description": "Read-only. Report size in mm (y is up), face count, whether the mesh is "
-                       "watertight, volume in cm3, its lowest y in mm, and a symmetry score per axis.",
+                       "a closed solid (watertight), volume in cm3, its lowest y in mm, and a "
+                       "symmetry score per axis. The current numbers are already in the system "
+                       "message; call this only after a change, to check it.",
         "input_schema": {"type": "object", "properties": {}},
     },
     {
         "name": "set_size_mm",
-        "description": "Scale the model so one axis has the given size in mm.",
+        "description": "Scale the model so one axis has the given size in mm. Height is axis y. "
+                       "uniform true (the default) keeps the proportions, which is what \"make it "
+                       "N mm tall\" means; uniform false stretches only that axis.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -71,8 +83,9 @@ TOOLS = [
     },
     {
         "name": "flatten_base",
-        "description": "Cut everything below cut_mm above the lowest point and cap the cut so the "
-                       "model stands flat.",
+        "description": "Cut everything below cut_mm above the lowest point and cap the cut flat, "
+                       "so the model stands. Use only when asked to flatten the bottom or make it "
+                       "stand; it makes the model shorter by cut_mm.",
         "input_schema": {
             "type": "object",
             "properties": {"cut_mm": {"type": "number", "minimum": 0.1, "maximum": 500}},
@@ -81,8 +94,10 @@ TOOLS = [
     },
     {
         "name": "add_base",
-        "description": "Add a plinth under the model's footprint. The new surface gets the colour "
-                       "if one is given, otherwise the model's bottom colour.",
+        "description": "Add a plinth under the model's footprint. The base adds height_mm under "
+                       "the model: a 50 mm model on a 3 mm base is 53 mm tall overall. The new "
+                       "surface gets the colour if one is given, otherwise the model's bottom "
+                       "colour.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -96,7 +111,8 @@ TOOLS = [
     },
     {
         "name": "smooth_region",
-        "description": "Smooth the surface inside a region, with a soft edge.",
+        "description": "Smooth the surface inside a region, with a soft edge. Typical: strength "
+                       "0.5, iterations 10.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -109,7 +125,9 @@ TOOLS = [
     },
     {
         "name": "scale_region",
-        "description": "Make a region bigger or smaller than the rest, with a soft edge.",
+        "description": "Make a region bigger or smaller than the rest, with a soft edge. Each "
+                       "part of a located region (such as each wing) scales about its own centre. "
+                       "\"A little smaller\" is about 0.85.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -149,7 +167,8 @@ TOOLS = [
     },
     {
         "name": "simplify",
-        "description": "Reduce the face count to about target_faces.",
+        "description": "Reduce the face count to at most target_faces (for example 100000 for "
+                       "\"100k faces\"). The result stays a closed solid.",
         "input_schema": {
             "type": "object",
             "properties": {"target_faces": {"type": "integer", "minimum": 100, "maximum": 2000000}},
@@ -158,7 +177,8 @@ TOOLS = [
     },
     {
         "name": "repair",
-        "description": "Fill holes and fix face winding. Reports what changed.",
+        "description": "Make the model a closed solid (fill holes, fix winding). Use when asked "
+                       "to repair it or to get it ready for printing.",
         "input_schema": {"type": "object", "properties": {}},
     },
 ]

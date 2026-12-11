@@ -145,6 +145,20 @@ describe('EditPanel', () => {
     expect(within(row).getByText('40 × 40 × 40 mm → 40 × 80 × 40 mm')).toBeInTheDocument()
   })
 
+  it('says the texture was kept when a change was patched onto it', async () => {
+    stubApi({ list: { versions: [version({ texture: 'patched', untextured_area_pct: 0.4 })], pending: [],
+      accepted: null } })
+    renderPanel()
+
+    const row = await waitFor(() => {
+      const el = document.querySelector('[data-version="1"]')
+      expect(el).not.toBeNull()
+      return el as HTMLElement
+    })
+    expect(within(row).getByText('texture kept, <1% new plain colour')).toBeInTheDocument()
+    expect(within(row).queryByText(/re-baked/)).toBeNull()
+  })
+
   it('accepts a version through the endpoint and then reloads and notifies the parent', async () => {
     const api = stubApi({
       list: { versions: [version()], pending: [], accepted: null },
