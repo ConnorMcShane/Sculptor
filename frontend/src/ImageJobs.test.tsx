@@ -136,7 +136,7 @@ describe('iterating on a generated image', () => {
     const fetched: string[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       fetched.push(String(input))
-      return new Response(new Blob(['png'], { type: 'image/png' }), { status: 200 })
+      return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200, headers: { 'Content-Type': 'image/png' } })
     }))
     render(<MakeImagePanel busy={false} onSubmit={vi.fn(async () => undefined)} />)
     const references = screen.getByText(/drop a generated image here/).closest('.image-field') as HTMLElement
