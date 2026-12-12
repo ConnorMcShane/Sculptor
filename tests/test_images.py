@@ -106,6 +106,16 @@ def test_prompt_only_job_makes_count_candidates_with_the_text_command(env) -> No
     assert all("--image-paths" not in call["argv"] for call in calls)
 
 
+def test_every_image_prompt_keeps_faces_and_asks_for_a_plain_background(env) -> None:
+    job_id = _post_image(env.client, prompt="a gnome in a garden", count=2, seed=5).json()["id"]
+    assert _wait_for(lambda: env.manager.jobs[job_id]["status"] == "completed")
+    for call in _calls(env):
+        prompt = call["argv"][call["argv"].index("--prompt") + 1]
+        assert prompt.startswith("a gnome in a garden. ")
+        assert main.IMAGE_STANDING_PROMPT in prompt
+        assert "same face" in prompt and "plain, blank, solid white background" in prompt
+
+
 def test_seeds_are_consecutive_from_the_chosen_seed(env) -> None:
     job_id = _post_image(env.client, prompt="seeds", count=3, seed=100).json()["id"]
     assert _wait_for(lambda: env.manager.jobs[job_id]["status"] == "completed")

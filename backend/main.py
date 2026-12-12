@@ -221,6 +221,16 @@ IMAGE_ASPECTS = {"1:1": (1, 1), "3:4": (3, 4), "2:3": (2, 3)}
 IMAGE_MAX_COUNT = 4
 IMAGE_MAX_REFS = 3
 PROMPT_MAX_CHARACTERS = 2000
+# Added to every image prompt, so faces keep their identity and backgrounds stay plain.
+IMAGE_STANDING_PROMPT = (
+    "If the image shows a person's face, keep that same person: the same face, features, "
+    "skin tone, hair and proportions, without idealising or changing them. "
+    "Use a plain, blank, solid white background, with no scene, props, floor or shadows."
+)
+
+
+def image_prompt(user_prompt: str) -> str:
+    return f"{user_prompt.strip()}. {IMAGE_STANDING_PROMPT}"
 
 
 def _mflux_bin_dir() -> Path:
@@ -498,7 +508,7 @@ class JobManager:
         command = [
             str(_mflux_bin_dir() / binary),
             "--model", str(_image_model_dir()),
-            "--prompt", settings["prompt"],
+            "--prompt", image_prompt(settings["prompt"]),
             "--width", str(settings["width"]), "--height", str(settings["height"]),
             "--steps", str(settings["steps"]),
             # Candidate n uses seed + n - 1, so a job's candidates are reproducible one by one.
