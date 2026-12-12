@@ -1,14 +1,17 @@
 import { useState } from 'react'
 import type { DragEvent } from 'react'
 import { ChevronDown, ChevronUp, GripVertical, Image as ImageGlyph, ListOrdered, LoaderCircle, X } from 'lucide-react'
+import { api, imageSettingsOf } from '../api'
 import type { GenerationJob } from '../api'
-import { formatDuration } from '../format'
+import { dateLabel, formatDuration } from '../format'
 import { moveInList } from '../queueOrder'
 
 type JobQueueProps = {
   running: GenerationJob | null
   /** Queued jobs in run order. */
   queued: GenerationJob[]
+  /** Newest finished jobs, shown below the queue. */
+  completed: GenerationJob[]
   selectedId: string | null
   onOpen: (id: string) => void
   onCancelRunning: () => void
@@ -21,7 +24,7 @@ function summary(job: GenerationJob) {
   return `${resolution} px · ${Math.round(target_faces / 1000)}k`
 }
 
-export function JobQueue({ running, queued, selectedId, onOpen, onCancelRunning, onRemove, onReorder }: JobQueueProps) {
+export function JobQueue({ running, queued, completed, selectedId, onOpen, onCancelRunning, onRemove, onReorder }: JobQueueProps) {
   const [dragId, setDragId] = useState<string | null>(null)
   // Insertion point while dragging: the item will land before this index.
   const [dropIndex, setDropIndex] = useState<number | null>(null)
@@ -172,9 +175,39 @@ export function JobQueue({ running, queued, selectedId, onOpen, onCancelRunning,
           ))}
         </ol>
       ) : (
-        !running && <p className="queue-empty">Generations you add wait here and run one after another.</p>
+        !running && !completed.length && <p className="queue-empty">Generations you add wait here and run one after another.</p>
       )}
       {queued.length > 1 && <p className="queue-hint">Drag to reorder. Jobs run top to bottom.</p>}
+
+      {completed.length > 0 && (
+        <>
+          <p className="queue-subhead">Completed</p>
+          <ul className="queue-list">
+            {completed.map((job) => {
+              const isImage = job.kind === 'image'
+              const thumb = isImage
+                ? api.candidateUrl(job.id, job.candidates?.[0] ?? 1)
+                : `/api/jobs/${job.id}/original`
+              return (
+                <li
+                  key={job.id}
+                  className={`queue-done ${selectedId === job.id ? 'is-selected' : ''}`}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onOpen(job.id)}
+                  onKeyDown={(event) => event.key === 'Enter' && onOpen(job.id)}
+                >
+                  <img className="queue-thumb" src={thumb} alt="" draggable={false} />
+                  <span className="queue-copy" title={job.original_name}>
+                    <b>{imageSettingsOf(job)?.prompt || job.original_name}</b>
+                    <small>{isImage ? 'Image' : '3D model'} · {dateLabel(job.created_at)}</small>
+                  </span>
+                </li>
+              )
+            })}
+          </ul>
+        </>
+      )}
     </section>
   )
 }

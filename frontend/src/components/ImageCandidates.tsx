@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Download, Upload } from 'lucide-react'
 import { api, imageSettingsOf } from '../api'
+import { CANDIDATE_MIME } from './MakeImagePanel'
 import type { GenerationJob } from '../api'
 
 /** Candidate grid for a finished image job. Use as input makes a normal Generate 3D job. */
@@ -35,6 +36,7 @@ export function ImageCandidates({
         <span className="stage-kicker">IMAGES</span>
         <b>{settings?.prompt ?? job.original_name}</b>
         <small>
+          Drag an image into Reference images to iterate on it.{' '}
           {settings ? `${settings.width} × ${settings.height} · seed ${settings.seed}` : null}
           {job.status === 'failed' && job.error ? ` · ${job.error}` : null}
         </small>
@@ -43,7 +45,17 @@ export function ImageCandidates({
         {Array.from({ length: count }, (_, position) => position + 1).map((index) => (
           <li className="candidate-tile" key={index}>
             {made.has(index) ? (
-              <img src={api.candidateUrl(job.id, index)} alt={`Candidate ${index}`} />
+              <img
+                src={api.candidateUrl(job.id, index)}
+                alt={`Candidate ${index}`}
+                draggable
+                title="Drag into Reference images to iterate on it"
+                onDragStart={(event) => {
+                  event.dataTransfer.effectAllowed = 'copy'
+                  event.dataTransfer.setData(CANDIDATE_MIME, JSON.stringify({ jobId: job.id, index }))
+                  event.dataTransfer.setData('text/plain', `candidate-${index}.png`)
+                }}
+              />
             ) : (
               <div className="candidate-missing">Not made</div>
             )}

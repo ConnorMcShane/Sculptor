@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react'
-import type { FormEvent } from 'react'
+import type { DragEvent, FormEvent } from 'react'
 import { ChevronDown, ImagePlus, ListPlus, Sparkles, X } from 'lucide-react'
-import { IMAGE_PROMPT_LIMIT, IMAGE_REFERENCE_LIMIT } from '../api'
+import { api, IMAGE_PROMPT_LIMIT, IMAGE_REFERENCE_LIMIT } from '../api'
 import type { ImageRequest } from '../api'
+
+/** Drag data for a generated candidate: JSON with its job id and candidate number. */
+export const CANDIDATE_MIME = 'application/x-sculptor-candidate'
 
 export const REFERENCE_LIMIT_MESSAGE = `Use at most ${IMAGE_REFERENCE_LIMIT} reference images.`
 
@@ -33,7 +36,6 @@ export function MakeImagePanel({
 }) {
   const [prompt, setPrompt] = useState('')
   const [refs, setRefs] = useState<File[]>([])
-  const [count, setCount] = useState(2)
   const [size, setSize] = useState<ImageRequest['size']>(1024)
   const [aspect, setAspect] = useState<ImageRequest['aspect']>('3:4')
   const [seedText, setSeedText] = useState('')
@@ -42,6 +44,7 @@ export function MakeImagePanel({
   const [error, setError] = useState<string | null>(null)
   const [previews, setPreviews] = useState<string[]>([])
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [dropping, setDropping] = useState(false)
 
   useEffect(() => {
     const urls = refs.map((file) => URL.createObjectURL(file))
@@ -53,11 +56,36 @@ export function MakeImagePanel({
   const seedValid = seed === null || (Number.isInteger(seed) && seed >= 0)
   const canSend = canSubmitImage(prompt) && seedValid && !submitting
 
-  function addFiles(files: FileList | null) {
-    if (!files || files.length === 0) return
-    const result = addReferences(refs, Array.from(files))
+  function addFiles(files: File[]) {
+    if (files.length === 0) return
+    const result = addReferences(refs, files)
     setRefs(result.refs)
     setRefusedNote(result.refused ? REFERENCE_LIMIT_MESSAGE : null)
+  }
+
+  function accepts(event: DragEvent) {
+    const types = Array.from(event.dataTransfer.types)
+    return types.includes(CANDIDATE_MIME) || types.includes('Files')
+  }
+
+  /** A generated candidate becomes a reference image: it is fetched and added like an upload. */
+  async function dropReference(event: DragEvent) {
+    event.preventDefault()
+    setDropping(false)
+    const payload = event.dataTransfer.getData(CANDIDATE_MIME)
+    if (!payload) {
+      addFiles(Array.from(event.dataTransfer.files))
+      return
+    }
+    try {
+      const { jobId, index } = JSON.parse(payload) as { jobId: string; index: number }
+      const response = await fetch(api.candidateUrl(jobId, index), { cache: 'no-cache' })
+      if (!response.ok) throw new Error('Could not load that image.')
+      const blob = await response.blob()
+      addFiles([new File([blob], `candidate-${index}.png`, { type: blob.type || 'image/png' })])
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Could not load that image.')
+    }
   }
 
   async function submit(event: FormEvent) {
@@ -66,7 +94,7 @@ export function MakeImagePanel({
     setSubmitting(true)
     setError(null)
     try {
-      await onSubmit({ prompt, count, size, aspect, seed, refs })
+      await onSubmit({ prompt, count: 1, size, aspect, seed, refs })
       setPrompt('')
       setRefs([])
       setRefusedNote(null)
@@ -91,8 +119,20 @@ export function MakeImagePanel({
         <small>{prompt.length} / {IMAGE_PROMPT_LIMIT}</small>
       </label>
 
-      <div className="image-field">
-        <span>REFERENCES (OPTIONAL, UP TO {IMAGE_REFERENCE_LIMIT})</span>
+      <div
+        className={`image-field ${dropping ? 'is-drop' : ''}`}
+        onDragOver={(event) => {
+          if (!accepts(event)) return
+          event.preventDefault()
+          event.dataTransfer.dropEffect = 'copy'
+          setDropping(true)
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropping(false)
+        }}
+        onDrop={(event) => void dropReference(event)}
+      >
+        <span>REFERENCES (OPTIONAL, UP TO {IMAGE_REFERENCE_LIMIT}) · drop a generated image here</span>
         <div className="ref-tray">
           {refs.map((file, index) => (
             <div className="ref-thumb" key={`${file.name}-${index}`}>
@@ -116,7 +156,7 @@ export function MakeImagePanel({
                 accept="image/png,image/jpeg,image/webp"
                 multiple
                 onChange={(event) => {
-                  addFiles(event.target.files)
+                  addFiles(Array.from(event.target.files ?? []))
                   event.target.value = ''
                 }}
               />
@@ -126,13 +166,14 @@ export function MakeImagePanel({
         {refusedNote && <small className="field-error" role="alert">{refusedNote}</small>}
       </div>
 
+      <button className="button button-generate" type="submit" disabled={!canSend}>
+        {busy ? <ListPlus size={17} /> : <Sparkles size={17} />}
+        {busy ? 'Add to queue' : 'Make image'}
+        <span>↗</span>
+      </button>
+      {error && <p className="inline-error" role="alert">{error}</p>}
+
       <div className="image-options image-settings">
-        <label>
-          <span>COUNT</span>
-          <select value={count} onChange={(event) => setCount(Number(event.target.value))}>
-            {[1, 2, 3, 4].map((value) => <option key={value} value={value}>{value}</option>)}
-          </select>
-        </label>
         <label>
           <span>SIZE</span>
           <select value={size} onChange={(event) => setSize(Number(event.target.value) as ImageRequest['size'])}>
@@ -172,13 +213,6 @@ export function MakeImagePanel({
       {!seedValid && <small className="field-error">The seed must be a whole number.</small>}
 
       <p className="image-note">Runs on this Mac. Each image takes about 1 to 3 minutes at 1024 px.</p>
-      {error && <p className="inline-error" role="alert">{error}</p>}
-
-      <button className="button button-generate" type="submit" disabled={!canSend}>
-        {busy ? <ListPlus size={17} /> : <Sparkles size={17} />}
-        {busy ? 'Add to queue' : 'Make image'}
-        <span>↗</span>
-      </button>
     </form>
   )
 }

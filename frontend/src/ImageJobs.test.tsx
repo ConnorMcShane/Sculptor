@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 import { buildImageForm, IMAGE_REFERENCE_LIMIT } from './api'
 import type { GenerationJob, ImageRequest, SetupStatus } from './api'
-import { addReferences, canSubmitImage, MakeImagePanel, REFERENCE_LIMIT_MESSAGE } from './components/MakeImagePanel'
+import { addReferences, canSubmitImage, CANDIDATE_MIME, MakeImagePanel, REFERENCE_LIMIT_MESSAGE } from './components/MakeImagePanel'
+import { JobQueue } from './components/JobQueue'
 import { ImageCandidates } from './components/ImageCandidates'
 
 vi.mock('./ModelViewer', () => ({ ModelViewer: () => <div data-testid="viewer" /> }))
@@ -100,14 +101,14 @@ describe('MakeImagePanel', () => {
     expect(screen.getAllByRole('img').filter((img) => img.getAttribute('alt')?.startsWith('Reference'))).toHaveLength(3)
   })
 
-  it('posts the chosen fields and says "Add to queue" while busy', async () => {
+  it('makes one image at a time (no count option) and says "Add to queue" while busy', async () => {
     const onSubmit = vi.fn(async (_input: ImageRequest) => undefined)
     const { rerender } = render(<MakeImagePanel busy={false} onSubmit={onSubmit} />)
     fireEvent.change(document.querySelector('textarea') as HTMLTextAreaElement, { target: { value: 'a gnome' } })
-    fireEvent.change(screen.getByLabelText(/COUNT/i), { target: { value: '3' } })
+    expect(screen.queryByLabelText(/COUNT/i)).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: /make image/i }))
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
-    expect(onSubmit.mock.calls[0][0]).toMatchObject({ prompt: 'a gnome', count: 3, size: 1024, aspect: '3:4', seed: null })
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ prompt: 'a gnome', count: 1, size: 1024, aspect: '3:4', seed: null })
     rerender(<MakeImagePanel busy onSubmit={onSubmit} />)
     expect(screen.getByRole('button', { name: /add to queue/i })).toBeDisabled()
   })
@@ -130,6 +131,40 @@ describe('ImageCandidates', () => {
   })
 })
 
+describe('iterating on a generated image', () => {
+  it('dropping a generated candidate onto the references adds it as a reference image', async () => {
+    const fetched: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      fetched.push(String(input))
+      return new Response(new Blob(['png'], { type: 'image/png' }), { status: 200 })
+    }))
+    render(<MakeImagePanel busy={false} onSubmit={vi.fn(async () => undefined)} />)
+    const references = screen.getByText(/drop a generated image here/).closest('.image-field') as HTMLElement
+    fireEvent.drop(references, {
+      dataTransfer: {
+        types: [CANDIDATE_MIME],
+        files: [],
+        getData: (type: string) => (type === CANDIDATE_MIME ? JSON.stringify({ jobId: 'img1', index: 2 }) : ''),
+      },
+    })
+    expect(await screen.findByAltText('Reference 1: candidate-2.png')).toBeInTheDocument()
+    expect(fetched).toEqual(['/api/jobs/img1/candidates/2'])
+  })
+
+  it('the queue lists completed generations of both kinds and opens them', () => {
+    const onOpen = vi.fn()
+    const model = imageJob({ id: 'shape9', kind: 'shape', original_name: 'gnome.png', candidates: null, has_model: true })
+    render(
+      <JobQueue running={null} queued={[]} completed={[imageJob(), model]} selectedId={null}
+        onOpen={onOpen} onCancelRunning={vi.fn()} onRemove={vi.fn()} onReorder={vi.fn()} />,
+    )
+    const completed = screen.getByText('Completed').parentElement as HTMLElement
+    expect(within(completed).getAllByRole('button').map((node) => node.textContent)).toHaveLength(2)
+    fireEvent.click(within(completed).getByText('gnome.png'))
+    expect(onOpen).toHaveBeenCalledWith('shape9')
+  })
+})
+
 describe('Image jobs in the studio', () => {
   it('opens a finished image job, uses candidate 1 and selects the new 3D job', async () => {
     const calls: string[] = []
@@ -145,7 +180,13 @@ describe('Image jobs in the studio', () => {
     }))
     render(<App />)
 
-    fireEvent.click(await screen.findByRole('button', { name: /a garden gnome/ }))
+    // The name also appears under Completed in the queue, so open it from the sidebar's recent list.
+    const recent = await waitFor(() => {
+      const element = document.querySelector('.sidebar-history') as HTMLElement | null
+      expect(element).not.toBeNull()
+      return element as HTMLElement
+    })
+    fireEvent.click(await within(recent).findByRole('button', { name: /a garden gnome/ }))
     expect(await screen.findByRole('region', { name: /image candidates/i })).toBeInTheDocument()
     fireEvent.click(screen.getAllByRole('button', { name: /use as input/i })[0])
 

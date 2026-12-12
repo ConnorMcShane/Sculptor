@@ -134,6 +134,14 @@ function App() {
     () => jobs.filter((job) => job.status === 'queued').sort((a, b) => (a.queue_position ?? 0) - (b.queue_position ?? 0)),
     [jobs],
   )
+  // Newest finished generations, both kinds, shown under the queue.
+  const completedJobs = useMemo(
+    () => jobs
+      .filter((job) => job.status === 'completed')
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, 8),
+    [jobs],
+  )
   useEffect(() => {
     if (!watchedImageId) return
     const watched = jobs.find((job) => job.id === watchedImageId)
@@ -261,6 +269,25 @@ function App() {
     setPage('studio')
     setSelectedId(null)
     clearUpload()
+  }
+
+  /** The newest job of one kind: images for Make image, 3D models for Photo → 3D. */
+  function newestOfKind(kind: 'image' | 'photo') {
+    const matching = jobs
+      .filter((job) => (job.kind === 'image') === (kind === 'image'))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+    return matching[0]?.id ?? null
+  }
+
+  /** Switching tab swaps the preview to a job of that tab's kind, so images and models never share it. */
+  function switchMode(mode: 'photo' | 'image') {
+    if (mode === inputMode) return
+    const keep = selectedJob && (selectedJob.kind === 'image') === (mode === 'image') ? selectedJob.id : null
+    const next = keep ?? newestOfKind(mode)
+    if (next !== selectedId && !confirmDiscardSculpt()) return
+    if (next !== selectedId) setSculptMode(false)
+    setInputMode(mode)
+    setSelectedId(next)
   }
 
   function openJob(jobId: string) {
@@ -609,14 +636,14 @@ function App() {
                 <button
                   aria-pressed={inputMode === 'image'}
                   className={inputMode === 'image' ? 'selected' : ''}
-                  onClick={() => setInputMode('image')}
+                  onClick={() => switchMode('image')}
                 >
                   Make image
                 </button>
                 <button
                   aria-pressed={inputMode === 'photo'}
                   className={inputMode === 'photo' ? 'selected' : ''}
-                  onClick={() => setInputMode('photo')}
+                  onClick={() => switchMode('photo')}
                 >
                   Photo → 3D
                 </button>
@@ -652,14 +679,6 @@ function App() {
                 onResetCrop={() => originalFile && acceptFile(originalFile)}
                 isCropped={Boolean(file && originalFile && file !== originalFile)}
               />
-              <div className="input-tip">
-                <CircleAlert size={15} />
-                <p>
-                  Best results come from one clear subject. Busy backgrounds or multiple views may merge into
-                  a single shape.
-                </p>
-              </div>
-              <SettingsPanel settings={settings} updateSetting={updateSetting} setup={setup} showHardware={false} />
               <button
                 className="button button-generate"
                 disabled={!file || !imageMetadata || isValidating}
@@ -669,12 +688,20 @@ function App() {
                 {activeJob || queuedJobs.length ? 'Add to queue' : 'Generate model'}
                 <span>↗</span>
               </button>
-              </>
-              )}
               {actionError && (
                 <p className="inline-error" role="alert">
                   {actionError}
                 </p>
+              )}
+              <div className="input-tip">
+                <CircleAlert size={15} />
+                <p>
+                  Best results come from one clear subject. Busy backgrounds or multiple views may merge into
+                  a single shape.
+                </p>
+              </div>
+              <SettingsPanel settings={settings} updateSetting={updateSetting} setup={setup} showHardware={false} />
+              </>
               )}
               {inputMode === 'photo' && selectedJob?.kind !== 'image' && selectedJob?.status === 'completed' &&
                 selectedJob.has_model && (
@@ -830,7 +857,7 @@ function App() {
                       pick={editPick?.centre ?? null}
                     />
                   </Suspense>
-                ) : activeJob ? (
+                ) : activeJob && (activeJob.kind === 'image') === (inputMode === 'image') ? (
                   <GenerationProgress job={activeJob} onCancel={cancelGeneration} />
                 ) : (
                   <div className="viewport-empty">
@@ -900,6 +927,7 @@ function App() {
               <JobQueue
                 running={activeJob}
                 queued={queuedJobs}
+                completed={completedJobs}
                 selectedId={selectedId}
                 onOpen={openJob}
                 onCancelRunning={cancelGeneration}
