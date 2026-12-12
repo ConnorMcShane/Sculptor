@@ -216,7 +216,7 @@ describe('Sculptor', () => {
 
     const names = () => Array.from(document.querySelectorAll('.queue-item .queue-copy b')).map((node) => node.textContent)
 
-    it('lists the running job and the queue in order under the Generate button', async () => {
+    it('lists the running job and the queue in order in the right-hand queue column', async () => {
       mockQueue([])
       render(<App />)
 

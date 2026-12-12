@@ -39,7 +39,7 @@ import { useSculptShortcuts } from './sculpt/useSculptShortcuts'
 import type { CameraView, ModelStats, StudioLight } from './ModelViewer'
 import { formatDuration, dateLabel, errorText } from './format'
 import { UploadPanel } from './components/UploadPanel'
-import { SettingsPanel } from './components/SettingsPanel'
+import { HardwareStatus, SettingsPanel } from './components/SettingsPanel'
 import { GenerationProgress } from './components/GenerationProgress'
 import { DiagnosticsPanel } from './components/DiagnosticsPanel'
 import { HistoryPage } from './pages/HistoryPage'
@@ -659,6 +659,7 @@ function App() {
                   a single shape.
                 </p>
               </div>
+              <SettingsPanel settings={settings} updateSetting={updateSetting} setup={setup} showHardware={false} />
               <button
                 className="button button-generate"
                 disabled={!file || !imageMetadata || isValidating}
@@ -675,15 +676,6 @@ function App() {
                   {actionError}
                 </p>
               )}
-              <JobQueue
-                running={activeJob}
-                queued={queuedJobs}
-                selectedId={selectedId}
-                onOpen={openJob}
-                onCancelRunning={cancelGeneration}
-                onRemove={removeFromQueue}
-                onReorder={reorderQueue}
-              />
               {inputMode === 'photo' && selectedJob?.kind !== 'image' && selectedJob?.status === 'completed' &&
                 selectedJob.has_model && (
                 <EditPanel
@@ -904,7 +896,18 @@ function App() {
                 <DiagnosticsPanel diagnostics={visibleDiagnostics} jobId={selectedJob.id} />
               )}
             </section>
-            <SettingsPanel settings={settings} updateSetting={updateSetting} setup={setup} />
+            <aside className="queue-column" aria-label="Queue and hardware">
+              <JobQueue
+                running={activeJob}
+                queued={queuedJobs}
+                selectedId={selectedId}
+                onOpen={openJob}
+                onCancelRunning={cancelGeneration}
+                onRemove={removeFromQueue}
+                onReorder={reorderQueue}
+              />
+              <HardwareStatus setup={setup} />
+            </aside>
           </main>
         )}
 

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
-import { ImagePlus, ListPlus, Sparkles, X } from 'lucide-react'
+import { ChevronDown, ImagePlus, ListPlus, Sparkles, X } from 'lucide-react'
 import { IMAGE_PROMPT_LIMIT, IMAGE_REFERENCE_LIMIT } from '../api'
 import type { ImageRequest } from '../api'
 
@@ -41,6 +41,7 @@ export function MakeImagePanel({
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [previews, setPreviews] = useState<string[]>([])
+  const [advancedOpen, setAdvancedOpen] = useState(false)
 
   useEffect(() => {
     const urls = refs.map((file) => URL.createObjectURL(file))
@@ -125,7 +126,7 @@ export function MakeImagePanel({
         {refusedNote && <small className="field-error" role="alert">{refusedNote}</small>}
       </div>
 
-      <div className="image-options">
+      <div className="image-options image-settings">
         <label>
           <span>COUNT</span>
           <select value={count} onChange={(event) => setCount(Number(event.target.value))}>
@@ -144,15 +145,29 @@ export function MakeImagePanel({
             {ASPECTS.map((value) => <option key={value} value={value}>{value}</option>)}
           </select>
         </label>
-        <label>
-          <span>SEED</span>
-          <input
-            inputMode="numeric"
-            placeholder="Random"
-            value={seedText}
-            onChange={(event) => setSeedText(event.target.value.replace(/[^0-9]/g, ''))}
-          />
-        </label>
+      </div>
+
+      <button
+        type="button"
+        className="advanced-toggle"
+        aria-expanded={advancedOpen}
+        onClick={() => setAdvancedOpen((open) => !open)}
+      >
+        <span>Advanced options</span>
+        <ChevronDown size={15} />
+      </button>
+      <div className={`advanced-options ${advancedOpen ? 'is-open' : ''}`}>
+        <div className="image-options">
+          <label>
+            <span>SEED</span>
+            <input
+              inputMode="numeric"
+              placeholder="Random"
+              value={seedText}
+              onChange={(event) => setSeedText(event.target.value.replace(/[^0-9]/g, ''))}
+            />
+          </label>
+        </div>
       </div>
       {!seedValid && <small className="field-error">The seed must be a whole number.</small>}
 

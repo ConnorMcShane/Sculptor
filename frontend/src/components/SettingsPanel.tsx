@@ -14,10 +14,13 @@ export function SettingsPanel({
   settings,
   updateSetting,
   setup,
+  showHardware = true,
 }: {
   settings: GenerationSettings
   updateSetting: <Key extends keyof GenerationSettings>(key: Key, value: GenerationSettings[Key]) => void
   setup: SetupStatus
+  /** The Studio shows the hardware status under the queue instead, so it passes false. */
+  showHardware?: boolean
 }) {
   return (
     <aside className="settings-panel">
@@ -203,6 +206,15 @@ export function SettingsPanel({
           onChange={(checked) => updateSetting('save_checkpoints', checked)}
         />
       </div>
+      {showHardware && <HardwareStatus setup={setup} />}
+    </aside>
+  )
+}
+
+/** The Mac's chip, free storage and memory, shown under the settings or the queue. */
+export function HardwareStatus({ setup }: { setup: SetupStatus }) {
+  return (
+    <div className="hardware-status">
       <div className="settings-divider" />
       <div className="hardware-mini">
         <div className="hardware-icon">
@@ -225,7 +237,7 @@ export function SettingsPanel({
         {formatBytes(setup.system.memory_available_bytes)} available now. 1024 peaks around 13 to 17 GB;
         512 is the lighter option.
       </p>
-    </aside>
+    </div>
   )
 }
 
