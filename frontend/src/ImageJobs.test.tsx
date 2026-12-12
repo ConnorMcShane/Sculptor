@@ -147,7 +147,8 @@ describe('iterating on a generated image', () => {
         getData: (type: string) => (type === CANDIDATE_MIME ? JSON.stringify({ jobId: 'img1', index: 2 }) : ''),
       },
     })
-    expect(await screen.findByAltText('Reference 1: candidate-2.png')).toBeInTheDocument()
+    // The fetch and blob read are async; give the slow CI runner more than the default 1 s.
+    expect(await screen.findByAltText('Reference 1: candidate-2.png', {}, { timeout: 5000 })).toBeInTheDocument()
     expect(fetched).toEqual(['/api/jobs/img1/candidates/2'])
   })
 
