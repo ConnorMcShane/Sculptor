@@ -21,3 +21,9 @@ __pycache__/
 
 # Personal scratch images kept out of the repository root
 /*.png
+
+# Face-eval photos of real people and their outputs: never commit
+eval/private/
+eval/out/
+.eval-venv/
+.image-venv/

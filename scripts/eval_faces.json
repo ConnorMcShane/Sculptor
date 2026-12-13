@@ -1,0 +1,173 @@
+{
+  "_note": "Thresholds are frozen after calibration (see docs/plans/05-RESULTS.md). Do not edit them to make a run pass.",
+  "thresholds": {
+    "arcface_photo": 0.45,
+    "judge_identity_min": 4,
+    "background_band_fraction": 0.06,
+    "background_within_levels": 14,
+    "background_fraction_min": 0.92
+  },
+  "seeds": [
+    11,
+    22,
+    33
+  ],
+  "quick_seeds": [
+    11
+  ],
+  "size": [
+    768,
+    1024
+  ],
+  "steps": 4,
+  "configs": {
+    "standing": {
+      "prompt": "standing",
+      "refs": [
+        "me/ref1.jpg"
+      ]
+    },
+    "identity_first": {
+      "prompt": "identity_first",
+      "refs": [
+        "me/ref1.jpg"
+      ]
+    },
+    "face_crop": {
+      "prompt": "standing",
+      "refs": [
+        "me/ref1.jpg",
+        "me/face1.jpg"
+      ]
+    },
+    "klein9b_standing": {
+      "prompt": "standing",
+      "refs": [
+        "me/ref1.jpg",
+        "me/face1.jpg"
+      ],
+      "model_dir": "~/Library/Application Support/Pixal3D Studio/models/flux2-klein-9b-q4"
+    },
+    "klein9b_standing_full_ref": {
+      "prompt": "standing",
+      "refs": [
+        "me/ref1.jpg"
+      ],
+      "model_dir": "~/Library/Application Support/Pixal3D Studio/models/flux2-klein-9b-q4"
+    }
+  },
+  "prompts": {
+    "standing": "{user}. If the image shows a person's face, keep that same person: the same face, features, skin tone, hair and proportions, without idealising or changing them. Use a plain, blank, solid white background, with no scene, props, floor or shadows.",
+    "identity_first": "Keep the exact same person from the reference photo: the same face, eyes, nose, mouth, face shape, hair and facial hair. {user}. Plain, blank, solid white background, with no scene, props, floor or shadows."
+  },
+  "cases": [
+    {
+      "id": 1,
+      "type": "photo",
+      "fullbody": false,
+      "style": "photo",
+      "question": "Is the person wearing a Santa costume? Answer YES or NO.",
+      "user": "make a santa version of me",
+      "quick": false
+    },
+    {
+      "id": 2,
+      "type": "stylised",
+      "fullbody": true,
+      "style": "drawn",
+      "question": "Is the person wearing a Santa costume? Answer YES or NO.",
+      "user": "Use my face to make a santa character, that looks very much like me... my face exactly pretty much but make it styalised like an animation character and also make it full body",
+      "quick": true
+    },
+    {
+      "id": 3,
+      "type": "photo",
+      "fullbody": true,
+      "style": "photo",
+      "question": "Is the person wearing a Santa costume? Answer YES or NO.",
+      "user": "make a santa version of me, full body but please do not change my face at all",
+      "quick": true
+    },
+    {
+      "id": 4,
+      "type": "photo",
+      "fullbody": false,
+      "style": "photo",
+      "question": "Is the person wearing a dark suit? Answer YES or NO.",
+      "user": "me as a photo, same framing, wearing a dark suit",
+      "quick": false
+    },
+    {
+      "id": 5,
+      "type": "photo",
+      "fullbody": true,
+      "style": "photo",
+      "question": "Is the person wearing jeans and a t-shirt? Answer YES or NO.",
+      "user": "full body photo of me standing, jeans and a t-shirt",
+      "quick": true
+    },
+    {
+      "id": 6,
+      "type": "photo",
+      "fullbody": true,
+      "style": "photo",
+      "question": "Is the person waving? Answer YES or NO.",
+      "user": "full body photo of me waving, smiling",
+      "quick": false
+    },
+    {
+      "id": 7,
+      "type": "photo",
+      "fullbody": true,
+      "style": "photo",
+      "question": "Is the person wearing an astronaut suit with the helmet off? Answer YES or NO.",
+      "user": "full body photo of me in an astronaut suit, helmet off",
+      "quick": false
+    },
+    {
+      "id": 8,
+      "type": "stylised",
+      "fullbody": true,
+      "style": "drawn",
+      "question": "Is the person in a 3D animated film style? Answer YES or NO.",
+      "user": "me as a 3D animated film character, full body",
+      "quick": true
+    },
+    {
+      "id": 9,
+      "type": "stylised",
+      "fullbody": true,
+      "style": "drawn",
+      "question": "Is the person drawn as a flat 2D cartoon? Answer YES or NO.",
+      "user": "me as a flat 2D cartoon, full body",
+      "quick": false
+    },
+    {
+      "id": 10,
+      "type": "stylised",
+      "fullbody": false,
+      "style": "drawn",
+      "question": "Is the person drawn in an anime style? Answer YES or NO.",
+      "user": "me as an anime character, head and shoulders",
+      "quick": false
+    },
+    {
+      "id": 11,
+      "type": "stylised",
+      "fullbody": true,
+      "style": "drawn",
+      "question": "Does the person look like a clay figurine? Answer YES or NO.",
+      "user": "me as a clay figurine, full body",
+      "quick": false
+    },
+    {
+      "id": 12,
+      "type": "stylised",
+      "fullbody": true,
+      "style": "drawn",
+      "question": "Does the person look like a collectable toy figure? Answer YES or NO.",
+      "user": "me as a collectable toy figure, full body, for 3D printing",
+      "quick": true
+    }
+  ]
+}
