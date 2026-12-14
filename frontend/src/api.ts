@@ -85,6 +85,8 @@ export type ImageRequest = {
   /** Null asks the backend to pick and record a seed. */
   seed: number | null
   refs: File[]
+  /** Refine the face in a second pass against a crop of the first reference. Needs refs. */
+  keepFace?: boolean
 }
 
 export const IMAGE_REFERENCE_LIMIT = 3
@@ -98,6 +100,7 @@ export function buildImageForm(input: ImageRequest): FormData {
   form.append('size', String(input.size))
   form.append('aspect', input.aspect)
   if (input.seed !== null) form.append('seed', String(input.seed))
+  if (input.keepFace) form.append('keep_face', 'true')
   for (const ref of input.refs) form.append('refs', ref, ref.name)
   return form
 }
@@ -121,6 +124,8 @@ export type GenerationJob = {
   image: { width: number; height: number; size_bytes: number; format: string }
   settings: GenerationSettings
   error: string | null
+  /** A note about how the job ran, such as a fallback to the first pass. */
+  note?: string | null
   logs: string[]
   memory_bytes: number | null
   has_model: boolean

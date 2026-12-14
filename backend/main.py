@@ -233,6 +233,15 @@ def image_prompt(user_prompt: str) -> str:
     return f"{user_prompt.strip()}. {IMAGE_STANDING_PROMPT}"
 
 
+# "Keep facial features" runs both passes on the 9B model, which kept faces best in the eval.
+IMAGE_FACE_MODEL_NAME = "flux2-klein-9b-q4"
+PRESERVE_FACE_PROMPT = (
+    "Replace the face of the person in image 1 with the face of the person in image 2. "
+    "Keep the same face as image 2: the same eyes, nose, mouth, face shape, hair and skin. "
+    "Keep everything else in image 1 exactly as it is: the art style, pose, clothing, and the plain white background."
+)
+
+
 def _mflux_bin_dir() -> Path:
     return Path(os.environ.get("SCULPTOR_MFLUX_BIN", IMAGE_VENV_BIN)).expanduser()
 
@@ -241,10 +250,33 @@ def _image_model_dir() -> Path:
     return DATA_ROOT / "models" / "flux2-klein-4b-q4"
 
 
+def _image_face_model_dir() -> Path:
+    return DATA_ROOT / "models" / IMAGE_FACE_MODEL_NAME
+
+
+def crop_largest_face(source: Path, destination: Path) -> bool:
+    """Crop the largest face in a reference photo. insightface lives in .image-venv, so this runs there.
+
+    Returns False when no face was found. Raises if the crop could not run at all.
+    """
+    result = subprocess.run(
+        [str(_mflux_bin_dir() / "python"), str(BACKEND_DIR / "image_face.py"), str(source), str(destination)],
+        capture_output=True, text=True, timeout=180,
+    )
+    if result.returncode == 0:
+        return True
+    if result.returncode == 2:
+        return False
+    detail = (result.stderr.strip().splitlines() or ["the face crop did not run"])[-1]
+    raise RuntimeError(detail)
+
+
 def inspect_image_setup() -> dict[str, Any]:
     runtime = (_mflux_bin_dir() / "mflux-generate-flux2").is_file()
     model = (_image_model_dir() / "mflux_model.json").is_file()
-    return {"ready": runtime and model, "runtime_installed": runtime, "model_saved": model}
+    face_model = (_image_face_model_dir() / "mflux_model.json").is_file()
+    return {"ready": runtime and model, "runtime_installed": runtime, "model_saved": model,
+            "face_model_saved": face_model}
 
 
 def image_dimensions(size: int, aspect: str) -> tuple[int, int]:
@@ -452,11 +484,15 @@ class JobManager:
         size: int,
         aspect: str,
         seed: int | None,
+        keep_face: bool = False,
     ) -> dict[str, Any]:
         """Add an image job to the queue. It makes `count` candidates, one run each."""
         setup = inspect_image_setup()
         if not setup["ready"]:
             raise HTTPException(409, {"message": "Set up the image model before making images.", "image": setup})
+        if keep_face and not setup["face_model_saved"]:
+            raise HTTPException(409, {"message": "Keeping facial features needs the 9B image model. Set it up first.",
+                                      "image": setup})
         if shutil.disk_usage(DATA_ROOT.parent).free < MIN_GENERATION_DISK_BYTES:
             raise HTTPException(507, "Free at least 2 GB of disk space before making images.")
 
@@ -473,6 +509,7 @@ class JobManager:
         settings = {
             "prompt": prompt, "count": count, "size": size, "aspect": aspect,
             "width": width, "height": height, "steps": IMAGE_STEPS, "refs": len(refs),
+            "keep_face": keep_face,
             # A chosen seed is kept exactly; otherwise one is picked now and recorded.
             "seed": seed if seed is not None else secrets.randbelow(2**31),
         }
@@ -491,6 +528,7 @@ class JobManager:
             "image": None,
             "settings": settings,
             "error": None,
+            "note": None,
         }
         with self.lock:
             ranks = [item.get("queue_rank", 0) for item in self.queued()]
@@ -500,50 +538,105 @@ class JobManager:
         self.dispatch()
         return self.public(job)
 
-    def _image_command(self, job: dict[str, Any], index: int) -> list[str]:
+    def _image_command(
+        self, job: dict[str, Any], index: int, *, output: Path | None = None,
+        model_dir: Path | None = None, image_paths: list[str] | None = None, prompt: str | None = None,
+    ) -> list[str]:
         settings = job["settings"]
         job_dir = JOBS_ROOT / job["id"]
-        refs = sorted((job_dir / "refs").glob("ref*")) if (job_dir / "refs").is_dir() else []
-        binary = "mflux-generate-flux2-edit" if refs else "mflux-generate-flux2"
+        if image_paths is None:
+            refs = sorted((job_dir / "refs").glob("ref*")) if (job_dir / "refs").is_dir() else []
+            image_paths = [str(path) for path in refs]
+        binary = "mflux-generate-flux2-edit" if image_paths else "mflux-generate-flux2"
         command = [
             str(_mflux_bin_dir() / binary),
-            "--model", str(_image_model_dir()),
-            "--prompt", image_prompt(settings["prompt"]),
+            "--model", str(model_dir or _image_model_dir()),
+            "--prompt", prompt if prompt is not None else image_prompt(settings["prompt"]),
             "--width", str(settings["width"]), "--height", str(settings["height"]),
             "--steps", str(settings["steps"]),
             # Candidate n uses seed + n - 1, so a job's candidates are reproducible one by one.
             "--seed", str(settings["seed"] + index - 1),
             "--low-ram",
-            "--output", str(job_dir / "candidates" / f"c{index}.png"),
+            "--output", str(output or job_dir / "candidates" / f"c{index}.png"),
         ]
-        if refs:
-            command.extend(["--image-paths", *map(str, refs)])
+        if image_paths:
+            command.extend(["--image-paths", *image_paths])
         return command
+
+    def _prepare_face(self, job: dict[str, Any]) -> Path | None:
+        """Crop the face from the first reference, or None (with a note) if there is none."""
+        job_dir = JOBS_ROOT / job["id"]
+        first_ref = sorted((job_dir / "refs").glob("ref*"))[0]
+        face = job_dir / "face.png"
+        try:
+            found = crop_largest_face(first_ref, face)
+        except Exception as failure:
+            job["note"] = f"Could not read the face in the reference photo ({failure}), so the image was made in one pass."
+            return None
+        if not found:
+            job["note"] = "No face was found in the reference photo, so the image was made in one pass."
+            return None
+        return face
+
+    def _failure_detail(self, job_id: str) -> str:
+        lines = _tail(_log_path(job_id))
+        detail = next((line.strip() for line in reversed(lines) if line.strip()),
+                      "No diagnostic output was captured.")
+        return _actionable_error(detail, lines)
 
     def _run_images(self, job_id: str, _input_path: Path | None) -> None:
         """Make each candidate in turn. Cancel stops after the running candidate."""
         job = self.jobs[job_id]
         count = job["settings"]["count"]
+        job_dir = JOBS_ROOT / job_id
+        candidates = job_dir / "candidates"
         error: str | None = None
         try:
             env = os.environ.copy()
+            face_path = self._prepare_face(job) if job["settings"].get("keep_face") else None
             for index in range(1, count + 1):
                 if job.get("status") == "cancelled":
                     break
-                command = self._image_command(job, index)
-                return_code = self._spawn(
-                    job, command, start_stage=f"Making image {index} of {count}",
-                    cwd=JOBS_ROOT / job_id, env=env,
-                )
-                with self.lock:
-                    self.processes.pop(job_id, None)
+                final = candidates / f"c{index}.png"
+                if face_path is None:
+                    passes = [(self._image_command(job, index), f"Making image {index} of {count}")]
+                else:
+                    # Pass 1 styles the image from the reference and the face crop; pass 2 edits
+                    # that result against the crop to bring the face back. Both use the 9B model.
+                    styled = candidates / f"c{index}_styled.png"
+                    first_ref = sorted((job_dir / "refs").glob("ref*"))[0]
+                    passes = [
+                        (self._image_command(job, index, output=styled, model_dir=_image_face_model_dir(),
+                                             image_paths=[str(first_ref), str(face_path)]),
+                         f"Making image {index} of {count}, pass 1 of 2"),
+                        (self._image_command(job, index, output=final, model_dir=_image_face_model_dir(),
+                                             image_paths=[str(styled), str(face_path)],
+                                             prompt=PRESERVE_FACE_PROMPT),
+                         f"Making image {index} of {count}, pass 2 of 2"),
+                    ]
+                return_code = 0
+                for position, (command, stage) in enumerate(passes):
+                    return_code = self._spawn(job, command, start_stage=stage, cwd=job_dir, env=env)
+                    with self.lock:
+                        self.processes.pop(job_id, None)
+                    if job.get("status") == "cancelled":
+                        break
+                    if return_code != 0 or not Path(command[command.index("--output") + 1]).is_file():
+                        if position == 1 and face_path is not None:
+                            # The second pass failed, so keep the first pass as the candidate.
+                            shutil.copyfile(styled, final)
+                            job["note"] = (f"Pass 2 failed for image {index}, so the first pass was kept. "
+                                           f"Keeping the face may not be exact for this image.")
+                            return_code = 0
+                            break
+                        error = self._failure_detail(job_id)
+                        break
                 if job.get("status") == "cancelled":
                     break
-                if return_code != 0 or not (JOBS_ROOT / job_id / "candidates" / f"c{index}.png").is_file():
-                    lines = _tail(_log_path(job_id))
-                    detail = next((line.strip() for line in reversed(lines) if line.strip()),
-                                  "No diagnostic output was captured.")
-                    error = _actionable_error(detail, lines)
+                if error is not None:
+                    break
+                if return_code != 0 or not final.is_file():
+                    error = self._failure_detail(job_id)
                     break
             with self.lock:
                 self.processes.pop(job_id, None)
@@ -1085,6 +1178,7 @@ class JobManager:
             "image": job.get("image"),
             "settings": job.get("settings"),
             "error": job.get("error"),
+            "note": job.get("note"),
             "logs": lines,
             "memory_bytes": process_memory,
             "has_model": model_path.is_file(),
@@ -1172,6 +1266,7 @@ async def create_image_job(
     size: int = Form(1024),
     aspect: str = Form("3:4"),
     seed: int | None = Form(None),
+    keep_face: bool = Form(False),
     refs: list[UploadFile] = File(default=[]),
 ) -> dict[str, Any]:
     prompt = prompt.strip()
@@ -1187,11 +1282,13 @@ async def create_image_job(
         raise HTTPException(422, f"Use at most {IMAGE_MAX_REFS} reference images.")
     if seed is not None and seed < 0:
         raise HTTPException(422, "The seed must be zero or more.")
+    if keep_face and not refs:
+        raise HTTPException(422, "Add a reference photo to keep facial features.")
     reference_files: list[tuple[bytes, str]] = []
     for upload in refs:
         content, metadata = await validate_upload(upload)
         reference_files.append((content, Path(metadata["filename"]).suffix.lower()))
-    return manager.create_image(prompt, reference_files, count, size, aspect, seed)
+    return manager.create_image(prompt, reference_files, count, size, aspect, seed, keep_face)
 
 
 def _image_candidate_path(job_id: str, index: int) -> Path:

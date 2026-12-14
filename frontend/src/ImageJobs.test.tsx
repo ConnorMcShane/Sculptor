@@ -71,6 +71,13 @@ describe('image job helpers', () => {
     expect(form.getAll('refs')).toHaveLength(2)
   })
 
+  it('sends keep_face only when the face is to be kept', () => {
+    const on = buildImageForm({ prompt: 'x', count: 1, size: 1024, aspect: '3:4', seed: null, refs: [file('a.png')], keepFace: true })
+    expect(on.get('keep_face')).toBe('true')
+    const off = buildImageForm({ prompt: 'x', count: 1, size: 1024, aspect: '3:4', seed: null, refs: [file('a.png')] })
+    expect(off.has('keep_face')).toBe(false)
+  })
+
   it('leaves the seed out when none is chosen', () => {
     const form = buildImageForm({ prompt: 'x', count: 1, size: 1024, aspect: '1:1', seed: null, refs: [] })
     expect(form.has('seed')).toBe(false)
@@ -99,6 +106,22 @@ describe('MakeImagePanel', () => {
     fireEvent.change(input, { target: { files: [file('1.png'), file('2.png'), file('3.png'), file('4.png')] } })
     expect(await screen.findByText(REFERENCE_LIMIT_MESSAGE)).toBeInTheDocument()
     expect(screen.getAllByRole('img').filter((img) => img.getAttribute('alt')?.startsWith('Reference'))).toHaveLength(3)
+  })
+
+  it('keeps the face checkbox off until a reference is added, then sends keepFace', async () => {
+    const onSubmit = vi.fn(async (_input: ImageRequest) => undefined)
+    render(<MakeImagePanel busy={false} onSubmit={onSubmit} />)
+    const keep = screen.getByRole('checkbox', { name: /keep facial features/i }) as HTMLInputElement
+    expect(keep).toBeDisabled()
+    const input = document.querySelector('.ref-add input') as HTMLInputElement
+    fireEvent.change(input, { target: { files: [file('me.png')] } })
+    expect(keep).toBeEnabled()
+    fireEvent.click(keep)
+    expect(keep.checked).toBe(true)
+    fireEvent.change(document.querySelector('textarea') as HTMLTextAreaElement, { target: { value: 'a portrait' } })
+    fireEvent.click(screen.getByRole('button', { name: /make image/i }))
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ keepFace: true })
   })
 
   it('makes one image at a time (no count option) and says "Add to queue" while busy', async () => {

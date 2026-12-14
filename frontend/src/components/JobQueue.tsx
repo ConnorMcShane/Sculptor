@@ -201,6 +201,7 @@ export function JobQueue({ running, queued, completed, selectedId, onOpen, onCan
                   <span className="queue-copy" title={job.original_name}>
                     <b>{imageSettingsOf(job)?.prompt || job.original_name}</b>
                     <small>{isImage ? 'Image' : '3D model'} · {dateLabel(job.created_at)}</small>
+                    {job.note && <small className="queue-note">{job.note}</small>}
                   </span>
                 </li>
               )

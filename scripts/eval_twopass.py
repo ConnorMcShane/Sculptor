@@ -6,7 +6,8 @@ import eval_faces as E
 NAME = sys.argv[1] if len(sys.argv) > 1 else "twopass-klein9b"
 SRC_RUN = sys.argv[2] if len(sys.argv) > 2 else "klein9b-quick"
 SRC_CONFIG = sys.argv[3] if len(sys.argv) > 3 else "klein9b_standing"
-MODEL = pathlib.Path(E.CONFIG["configs"]["klein9b_standing"]["model_dir"]).expanduser()
+# Second-pass model: the 9B folder by default; pass "4b" as the fourth argument for the 4B model.
+MODEL = E.MODEL_DIR if (len(sys.argv) > 4 and sys.argv[4] == "4b") else pathlib.Path(E.CONFIG["configs"]["klein9b_standing"]["model_dir"]).expanduser()
 PROMPT = ("Replace the face of the person in image 1 with the face of the person in image 2. "
           "Keep the same face as image 2: the same eyes, nose, mouth, face shape, hair and skin. "
           "Keep everything else in image 1 exactly as it is: the art style, pose, clothing, and the plain white background.")

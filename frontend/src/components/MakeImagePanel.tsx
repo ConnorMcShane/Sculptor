@@ -45,6 +45,7 @@ export function MakeImagePanel({
   const [previews, setPreviews] = useState<string[]>([])
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [dropping, setDropping] = useState(false)
+  const [keepFace, setKeepFace] = useState(false)
 
   useEffect(() => {
     const urls = refs.map((file) => URL.createObjectURL(file))
@@ -55,6 +56,8 @@ export function MakeImagePanel({
   const seed = seedText.trim() === '' ? null : Number(seedText)
   const seedValid = seed === null || (Number.isInteger(seed) && seed >= 0)
   const canSend = canSubmitImage(prompt) && seedValid && !submitting
+  // Keeping the face needs a reference photo to take the face from.
+  const keepFaceOn = keepFace && refs.length > 0
 
   function addFiles(files: File[]) {
     if (files.length === 0) return
@@ -94,7 +97,7 @@ export function MakeImagePanel({
     setSubmitting(true)
     setError(null)
     try {
-      await onSubmit({ prompt, count: 1, size, aspect, seed, refs })
+      await onSubmit({ prompt, count: 1, size, aspect, seed, refs, keepFace: keepFaceOn })
       setPrompt('')
       setRefs([])
       setRefusedNote(null)
@@ -165,6 +168,22 @@ export function MakeImagePanel({
         </div>
         {refusedNote && <small className="field-error" role="alert">{refusedNote}</small>}
       </div>
+
+      <label className={`keep-face ${refs.length === 0 ? 'is-disabled' : ''}`}>
+        <input
+          type="checkbox"
+          checked={keepFaceOn}
+          disabled={refs.length === 0}
+          onChange={(event) => setKeepFace(event.target.checked)}
+        />
+        <span>Keep facial features</span>
+      </label>
+      {keepFaceOn && (
+        <small className="image-note">
+          Makes the image in two passes on the 9B model, then edits the face against a crop of your reference.
+          About 15 minutes per image on this Mac.
+        </small>
+      )}
 
       <button className="button button-generate" type="submit" disabled={!canSend}>
         {busy ? <ListPlus size={17} /> : <Sparkles size={17} />}

@@ -20,6 +20,9 @@ argv = sys.argv[1:]
 log = Path(os.environ["FAKE_MFLUX_CALLS"])
 with log.open("a") as handle:
     handle.write(json.dumps({{"name": Path(sys.argv[0]).name, "argv": argv}}) + "\\n")
+fail_when = os.environ.get("FAKE_MFLUX_FAIL_WHEN")
+if fail_when and fail_when in " ".join(argv):
+    sys.exit(3)
 time.sleep(float(os.environ.get("FAKE_MFLUX_SLEEP", "0.2")))
 output = Path(argv[argv.index("--output") + 1])
 output.parent.mkdir(parents=True, exist_ok=True)
@@ -84,6 +87,20 @@ def _wait_for(condition, timeout=20.0):
             return True
         time.sleep(0.02)
     return False
+
+
+def _fake_face_crop(found: bool = True):
+    def crop(source, destination):
+        if found:
+            Image.new("RGB", (768, 768), (90, 70, 60)).save(destination)
+        return found
+    return crop
+
+
+def _add_face_model(data_root: Path) -> None:
+    model = data_root / "models" / "flux2-klein-9b-q4"
+    model.mkdir(parents=True, exist_ok=True)
+    (model / "mflux_model.json").write_text("{}")
 
 
 def _post_image(client, **data):
@@ -226,3 +243,78 @@ def test_image_setup_action_points_at_an_existing_script() -> None:
     script = main.PROJECT_ROOT / "scripts" / main.SETUP_SCRIPTS["image"]
     assert script.is_file()
     assert script.name == "setup_image_model.sh"
+
+
+def _reference_files():
+    return [("refs", ("a.png", _png_bytes((255, 0, 0)), "image/png"))]
+
+
+def test_keep_face_needs_a_reference_photo(env) -> None:
+    response = _post_image(env.client, prompt="keep my face", count=1, keep_face=True)
+    assert response.status_code == 422
+
+
+def test_keep_face_needs_the_9b_model_saved(env) -> None:
+    response = _post_image(env.client, prompt="keep my face", count=1, keep_face=True,
+                           files=_reference_files())
+    assert response.status_code == 409
+    assert "9B" in response.text
+
+
+def test_keep_face_runs_two_9b_passes_and_keeps_the_second(env, monkeypatch) -> None:
+    _add_face_model(main.DATA_ROOT)
+    monkeypatch.setattr(main, "crop_largest_face", _fake_face_crop(found=True))
+    response = _post_image(env.client, prompt="a painted portrait", count=1, seed=9, keep_face=True,
+                           files=_reference_files())
+    assert response.status_code == 200, response.text
+    job_id = response.json()["id"]
+    assert response.json()["settings"]["keep_face"] is True
+    assert _wait_for(lambda: env.manager.jobs[job_id]["status"] == "completed")
+    calls = _calls(env)
+    assert len(calls) == 2
+    face_model = str(main._image_face_model_dir())
+    assert all(face_model in call["argv"] for call in calls)
+    first, second = calls
+    assert first["argv"][first["argv"].index("--seed") + 1] == "9"
+    assert second["argv"][second["argv"].index("--seed") + 1] == "9"
+    first_paths = first["argv"][first["argv"].index("--image-paths") + 1:]
+    assert len(first_paths) == 2 and first_paths[1].endswith("face.png")
+    second_prompt = second["argv"][second["argv"].index("--prompt") + 1]
+    assert second_prompt == main.PRESERVE_FACE_PROMPT
+    assert (main.JOBS_ROOT / job_id / "candidates" / "c1_styled.png").is_file()
+    assert (main.JOBS_ROOT / job_id / "candidates" / "c1.png").is_file()
+    assert env.manager.jobs[job_id]["note"] is None
+
+
+def test_keep_face_without_a_face_makes_one_pass_and_says_so(env, monkeypatch) -> None:
+    _add_face_model(main.DATA_ROOT)
+    monkeypatch.setattr(main, "crop_largest_face", _fake_face_crop(found=False))
+    job_id = _post_image(env.client, prompt="no face here", count=1, seed=4, keep_face=True,
+                         files=_reference_files()).json()["id"]
+    assert _wait_for(lambda: env.manager.jobs[job_id]["status"] == "completed")
+    assert len(_calls(env)) == 1
+    assert "No face was found" in env.manager.jobs[job_id]["note"]
+
+
+def test_keep_face_keeps_the_first_pass_when_the_second_fails(env, monkeypatch) -> None:
+    _add_face_model(main.DATA_ROOT)
+    monkeypatch.setattr(main, "crop_largest_face", _fake_face_crop(found=True))
+    monkeypatch.setenv("FAKE_MFLUX_FAIL_WHEN", "same face as image 2")
+    job_id = _post_image(env.client, prompt="fallback", count=1, seed=6, keep_face=True,
+                         files=_reference_files()).json()["id"]
+    assert _wait_for(lambda: env.manager.jobs[job_id]["status"] == "completed")
+    candidate = main.JOBS_ROOT / job_id / "candidates" / "c1.png"
+    styled = main.JOBS_ROOT / job_id / "candidates" / "c1_styled.png"
+    assert candidate.read_bytes() == styled.read_bytes()
+    assert "Pass 2 failed" in env.manager.jobs[job_id]["note"]
+
+
+def test_keep_face_off_keeps_the_single_pass_command(env, monkeypatch) -> None:
+    _add_face_model(main.DATA_ROOT)
+    monkeypatch.setattr(main, "crop_largest_face", _fake_face_crop(found=True))
+    job_id = _post_image(env.client, prompt="plain", count=1, seed=8,
+                         files=_reference_files()).json()["id"]
+    assert _wait_for(lambda: env.manager.jobs[job_id]["status"] == "completed")
+    calls = _calls(env)
+    assert len(calls) == 1
+    assert str(main._image_model_dir()) in calls[0]["argv"]
