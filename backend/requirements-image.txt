@@ -1,2 +1,5 @@
 # Image venv (.image-venv): local FLUX.2 klein via mflux. Never install into .venv or .inference-venv.
 mflux==0.24.0
+# Face crop for "Keep facial features" (backend/image_face.py). Runs in this venv, not the app's.
+insightface==2.1
+onnxruntime==1.32.0

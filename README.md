@@ -17,6 +17,8 @@ Sculptor is a local studio for image-to-3D generation on Apple Silicon. Drop in 
 - **Sculpting.** Touch up a model with Blender-style brushes, then save it back. See [Sculpting](#sculpting).
 - **Region refinement.** Rebuild a small area, such as a face, at higher detail and blend it in. See [Refining a region](#refining-a-region).
 - **AI edits, on-device.** Describe a change in plain words ("make it 80 mm tall", "add a round base", "make the wings smaller") and a local language model applies it as a new version you can compare, accept or discard. See [AI edits (local)](#ai-edits-local).
+- **Image making, on-device.** Write a prompt, add up to three reference photos, and FLUX.2 klein makes an image you can use as the input for a 3D model. An optional *Keep facial features* pass tries to keep a reference face recognisable in stylised or full-body images. See [Making images](#making-images).
+- **Iterate in the queue.** Open any past image, 3D or edit job and its inputs and settings load back into the form, so you can change them and queue it again.
 - **History.** Every generation keeps its source image, settings, logs and checkpoints. Reopen any past run, reuse its source as a new input, or download it.
 - **Exports.** GLB (textured), a full local archive, and STL with local `trimesh` diagnostics (manifold, watertight and volume checks).
 - **Light and dark themes.** Follows your system setting by default and can be switched from the top bar.
@@ -32,6 +34,7 @@ Another example, a 1024-resolution generation with the 768 watertight grid and 6
 - Apple Silicon Mac running macOS 14 or newer
 - Memory: 1024 resolution (the default) peaks at roughly 13 to 17 GB, so 16 GB works but 32 GB is more comfortable. 512 resolution is lighter and suits smaller machines.
 - About 27 GB of free disk space for Pixal3D and DINOv3 model files, plus room for outputs, and about 6 GB more for the optional AI edit model
+- For image making: about 14 GB more for the FLUX.2 klein 4B and 9B models (both 4-bit), and a few hundred MB, downloaded once, for the face-detection models used by *Keep facial features*
 - `uv`, Node.js 20.19+ or 22.12+, npm, Git, `curl` and `lsof`
 - A Hugging Face account with approved access to the gated DINOv3 model
 
@@ -52,6 +55,16 @@ On first run the setup screen installs Pixal3D-MLX into a separate Python 3.12 e
 3. Use the download action in the setup screen. It fetches the pinned Pixal3D revision, the DINOv3 weights and the small NAF checkpoint, then converts it. Files already in the Hugging Face cache are reused.
 
 Stop the server with `./stop.sh`.
+
+### Optional: image models
+
+Making images needs its own environment and models. Run this once from the project folder, and accept the licences for `black-forest-labs/FLUX.2-klein-4B` and `black-forest-labs/FLUX.2-klein-9B` on Hugging Face first (the same account you use for `hf auth login`):
+
+```bash
+./scripts/setup_image_model.sh
+```
+
+It creates `.image-venv`, installs `mflux` and the face-detection packages, and saves two 4-bit models into `~/Library/Application Support/Pixal3D Studio/models/`: the 4B model for everyday images and the 9B model for *Keep facial features*. The setup screen can run the same script. Without it, the Make image tab says it needs setting up. Keep-face needs the 9B model.
 
 ## Using the studio
 
@@ -89,6 +102,49 @@ Generations are stored in:
 The folder keeps its original name so existing generations still load. Set `PIXAL3D_STUDIO_HOME` to use another location.
 
 Hugging Face model files stay in the standard `~/.cache/huggingface/hub` cache.
+
+## Making images
+
+The **Make image** tab is the first input tab. It makes an image from text, optionally guided by reference photos. The image can then go to **Photo → 3D**.
+
+1. **Write a prompt** of up to 2,000 characters. Sculptor adds a standing instruction to every prompt: if the image shows a person, keep that same face, features, skin tone and proportions, and use a plain, solid white background with no scene or shadows. You don't need to repeat it.
+2. **Add references** (optional, up to three). Upload photos with the reference box, or drag a candidate from a finished image onto it. The first reference is the one the face is taken from when *Keep facial features* is on.
+3. **Set the size and aspect** (512, 768 or 1024 pixels on the longest side; 3:4, 1:1 or 2:3). Under *Advanced options*, the seed is blank by default, which picks a random seed. A chosen seed is stored, so the same job can be reproduced.
+4. **Press Make image.** Each job makes one image. While another job is running the button reads **Add to queue**.
+
+A finished job shows its candidate image in the viewport. Then:
+
+- **Use as input** loads the image into **Photo → 3D**, with its settings unchanged. Nothing starts. Change any settings you want and press **Generate model** yourself.
+- **Drag** a candidate onto the reference box to use it as a reference for the next image.
+- **Click** the job in the queue to see its prompt, settings and references again.
+
+### Keeping facial features
+
+Tick **Keep facial features** under the reference box. The box is enabled once at least one reference is added. When it's on, a job runs in two passes, both on the 9B model:
+
+1. The image is styled from the first reference and a close crop of its face.
+2. The result is edited against that crop, to bring the face back towards the reference.
+
+A job with this option takes about 13 to 15 minutes at 1024 pixels on a 16 GB Apple Silicon Mac, several times longer than an ordinary image. If no face is found in the first reference, the image is made in one ordinary pass, and the queue shows a note saying so. If the second pass fails, the first-pass image is kept, with a note. Nothing is hidden: the notes appear under the completed job.
+
+This option is experimental. In our tests on the stylised and full-body cases, the second pass lifted face similarity for some images and not for others. It is worth checking each result against the reference before you use it.
+
+### Iterating on a generation
+
+Any job in the queue, completed or not, can be reopened to reuse its inputs:
+
+- **Image jobs** fill the form with the prompt, size, aspect, seed, keep-facial-features choice and references they were made with.
+- **Photo → 3D jobs** load their source photo and every setting into the photo tab.
+- **AI edit jobs** open their parent model at that version.
+
+Change anything you like and queue the result as a new job. The original job is kept unchanged.
+
+### Image limits
+
+- Each image is made on this Mac, one at a time. The 4B model takes about one to three minutes at 1024 pixels. Keep-face takes about 13 to 15 minutes.
+- Image jobs and 3D jobs take turns in the same queue, so they never run at once.
+- There are no masks or inpainting yet: an image is made from the prompt and references as a whole.
+- The FLUX.2 klein 9B model is under a non-commercial licence. Check that licence before you use Keep facial features for anything beyond personal use.
 
 ## How the solid rebuild works
 
@@ -147,6 +203,12 @@ npm --prefix frontend test
 npm --prefix frontend run build
 ```
 
+The image tests fake the mflux commands and don't need the models:
+
+```bash
+.venv/bin/python -m pytest tests/test_images.py -q
+```
+
 `pytest tests -q` skips the slow tests (mesh operation timings, and the real edit model's chat template, which needs `./scripts/setup_edit_model.sh` first). Run them with `-m slow`.
 
 The inference environment is isolated in `.inference-venv`. The engine is the upstream Pixal3D-MLX project, pinned to the commit in `engine_patches/BASE_COMMIT` and cloned into the git-ignored `engine/` directory. Sculptor's engine changes are kept in `engine_patches/pixal3d-mlx.patch`, which `./scripts/setup_runtime.sh` applies on top of that commit. After editing the engine clone, run `./scripts/refresh_engine_patch.sh` to update the patch. Run `./scripts/setup_runtime.sh` (or use the setup screen) to install or update it.
@@ -187,8 +249,11 @@ engine/        Pixal3D-MLX checkout, pinned and patched (git-ignored)
 engine_ext/    Sculptor modules the engine imports (solid rebuild)
 engine_patches/ Pinned engine commit and the patch applied to it
 scripts/       Runtime setup, model download and NAF conversion
-tests/         Backend, mesh operation and edit agent tests
+backend/image_face.py Finds and crops the face for Keep facial features (runs in .image-venv)
+tests/         Backend, mesh operation, edit agent and image tests
 ```
+
+The face-preservation eval (`scripts/eval_faces*.py`, `scripts/eval_twopass.py`) reads private test photos from `eval/private/` and writes results to `eval/out/`. Both folders are git-ignored and are never committed.
 
 ## Limitations
 
@@ -198,6 +263,7 @@ tests/         Backend, mesh operation and edit agent tests
 - 1024 generation is memory-heavy, and 1536 and 2048 more so. Close other large applications first, and keep the laptop plugged in: long runs are slow on battery.
 - The solid rebuild removes features thinner than about one voxel. It fills gaps, so the result is a solid rather than the thin shell the raw mesh describes.
 - AI edits are tested on one model. Finding a named part ("the head", "the wings") depends on the model reading rendered views, so check the before and after views before accepting. The edit's own self-check is cautious and often reports a subtle smoothing as not visible; that costs time, not a wrong result.
+- Image making is limited to the FLUX.2 klein models and to one image per job. Keep facial features has been tested on a small set of images only.
 - STL output is not color-preserving, and the diagnostics are a check, not a guarantee of printability. Meshes generated before the solid rebuild are not watertight and should be regenerated.
 
 ## Credits and license
