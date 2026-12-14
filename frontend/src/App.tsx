@@ -105,6 +105,7 @@ function App() {
   // The image job just submitted: when it finishes, its candidates open in the viewport.
   const [watchedImageId, setWatchedImageId] = useState<string | null>(null)
   const [settings, setSettings] = useState<GenerationSettings>(defaultSettings)
+  const [openedAt, setOpenedAt] = useState(0)
   const [file, setFile] = useState<File | null>(null)
   const [originalFile, setOriginalFile] = useState<File | null>(null)
   const [isCropping, setIsCropping] = useState(false)
@@ -290,6 +291,21 @@ function App() {
     setSelectedId(next)
   }
 
+  /** Opening a 2D→3D job loads its photo and settings, so they can be changed and generated again. */
+  async function loadJobInputs(job: GenerationJob) {
+    setSettings(job.settings as unknown as GenerationSettings)
+    try {
+      const response = await fetch(`/api/jobs/${job.id}/original`, { cache: 'no-cache' })
+      if (!response.ok) return
+      const blob = await response.blob()
+      const source = new File([blob], job.original_name, { type: blob.type || 'image/png' })
+      setOriginalFile(source)
+      await acceptFile(source)
+    } catch (error) {
+      setActionError(errorText(error))
+    }
+  }
+
   function openJob(jobId: string) {
     if (jobId !== selectedId && !confirmDiscardSculpt()) return
     if (jobId !== selectedId) setSculptMode(false)
@@ -297,7 +313,9 @@ function App() {
     setPage('studio')
     const opened = jobs.find((job) => job.id === jobId)
     setInputMode(opened?.kind === 'image' ? 'image' : 'photo')
+    setOpenedAt(Date.now())
     clearUpload()
+    if (opened && opened.kind === 'shape') void loadJobInputs(opened)
   }
 
   async function makeImages(input: ImageRequest) {
@@ -311,7 +329,7 @@ function App() {
   }
 
   /** Loads a candidate into the photo upload, ready for its settings and a manual Generate. */
-  async function useCandidate(job: GenerationJob, index: number) {
+  async function takeCandidate(job: GenerationJob, index: number) {
     setActionError(null)
     try {
       const response = await fetch(api.candidateUrl(job.id, index), { cache: 'no-cache' })
@@ -661,6 +679,8 @@ function App() {
                 <MakeImagePanel
                   busy={Boolean(activeJob || queuedJobs.length)}
                   onSubmit={makeImages}
+                  source={selectedJob?.kind === 'image' ? selectedJob : null}
+                  loadKey={openedAt}
                 />
               ) : (
               <>
@@ -826,7 +846,7 @@ function App() {
                   />
                 )}
                 {selectedJob?.kind === 'image' && selectedJob.status !== 'running' && selectedJob.status !== 'queued' ? (
-                  <ImageCandidates job={selectedJob} onUse={(index) => useCandidate(selectedJob, index)} />
+                  <ImageCandidates job={selectedJob} onUse={(index) => takeCandidate(selectedJob, index)} />
                 ) : selectedJob?.status === 'running' ? (
                   <GenerationProgress job={selectedJob} onCancel={cancelGeneration} />
                 ) : selectedJob?.status === 'queued' ? (

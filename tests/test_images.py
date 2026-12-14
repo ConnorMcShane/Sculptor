@@ -222,6 +222,16 @@ def test_candidate_endpoint_serves_png_and_use_makes_a_shape_job(env, monkeypatc
     assert (main.JOBS_ROOT / new_job["id"] / "original.png").read_bytes() == candidate_bytes
 
 
+def test_reference_endpoint_serves_the_references_an_image_job_used(env) -> None:
+    files = [("refs", ("a.png", _png_bytes((255, 0, 0)), "image/png"))]
+    job_id = _post_image(env.client, prompt="with a reference", count=1, seed=3, files=files).json()["id"]
+    assert _wait_for(lambda: env.manager.jobs[job_id]["status"] == "completed")
+    served = env.client.get(f"/api/jobs/{job_id}/refs/1")
+    assert served.status_code == 200
+    assert served.content == (main.JOBS_ROOT / job_id / "refs" / "ref1.png").read_bytes()
+    assert env.client.get(f"/api/jobs/{job_id}/refs/2").status_code == 404
+
+
 def test_status_reports_the_image_setup(env) -> None:
     status = env.client.get("/api/status").json()
     assert status["image"]["ready"] is True

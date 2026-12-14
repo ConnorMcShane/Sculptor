@@ -1519,6 +1519,16 @@ def download_original(job_id: str) -> FileResponse:
     return FileResponse(original, filename=manager.jobs[job_id]["original_name"], headers=NO_CACHE)
 
 
+@app.get("/api/jobs/{job_id}/refs/{number}")
+def download_reference(job_id: str, number: int) -> FileResponse:
+    """A reference image an image job was made with, so the form can show and reuse it."""
+    directory = _job_dir(job_id) / "refs"
+    reference = next(directory.glob(f"ref{number}.*"), None) if directory.is_dir() else None
+    if reference is None:
+        raise HTTPException(404, "Reference image not found.")
+    return FileResponse(reference, headers=NO_CACHE)
+
+
 @app.get("/api/jobs/{job_id}/archive")
 def download_archive(job_id: str) -> FileResponse:
     directory = _job_dir(job_id)

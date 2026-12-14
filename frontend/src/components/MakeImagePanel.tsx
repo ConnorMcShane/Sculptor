@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
 import type { DragEvent, FormEvent } from 'react'
 import { ChevronDown, ImagePlus, ListPlus, Sparkles, X } from 'lucide-react'
-import { api, IMAGE_PROMPT_LIMIT, IMAGE_REFERENCE_LIMIT } from '../api'
-import type { ImageRequest } from '../api'
+import { api, IMAGE_PROMPT_LIMIT, IMAGE_REFERENCE_LIMIT, imageSettingsOf } from '../api'
+import type { GenerationJob, ImageRequest } from '../api'
 
 /** Drag data for a generated candidate: JSON with its job id and candidate number. */
 export const CANDIDATE_MIME = 'application/x-sculptor-candidate'
@@ -29,10 +29,15 @@ const SIZES: ImageRequest['size'][] = [1024, 768, 512]
 export function MakeImagePanel({
   busy,
   onSubmit,
+  source = null,
+  loadKey = 0,
 }: {
   /** True while other jobs are running or queued, so the button says "Add to queue". */
   busy: boolean
   onSubmit: (input: ImageRequest) => Promise<void>
+  /** An image job whose prompt, settings and references fill the form when loadKey changes. */
+  source?: GenerationJob | null
+  loadKey?: number
 }) {
   const [prompt, setPrompt] = useState('')
   const [refs, setRefs] = useState<File[]>([])
@@ -46,6 +51,35 @@ export function MakeImagePanel({
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [dropping, setDropping] = useState(false)
   const [keepFace, setKeepFace] = useState(false)
+
+  // Opening an image job fills the form with what it was made from, so it can be changed and queued again.
+  useEffect(() => {
+    const settings = source ? imageSettingsOf(source) : null
+    if (!source || !settings) return
+    let cancelled = false
+    setPrompt(settings.prompt)
+    setSize(settings.size)
+    setAspect(settings.aspect)
+    setSeedText(String(settings.seed))
+    setKeepFace(Boolean(settings.keep_face))
+    setRefusedNote(null)
+    setError(null)
+    void (async () => {
+      const loaded: File[] = []
+      for (let number = 1; number <= settings.refs; number += 1) {
+        const response = await fetch(api.refUrl(source.id, number), { cache: 'no-cache' })
+        if (!response.ok) break
+        const blob = await response.blob()
+        const suffix = blob.type === 'image/jpeg' ? 'jpg' : 'png'
+        loaded.push(new File([blob], `reference-${number}.${suffix}`, { type: blob.type || 'image/png' }))
+      }
+      if (!cancelled) setRefs(loaded)
+    })()
+    return () => {
+      cancelled = true
+    }
+    // Only a new open of a job reloads the form; job updates while it runs must not reset edits.
+  }, [loadKey])
 
   useEffect(() => {
     const urls = refs.map((file) => URL.createObjectURL(file))

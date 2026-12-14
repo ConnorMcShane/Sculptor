@@ -137,6 +137,18 @@ describe('MakeImagePanel', () => {
   })
 })
 
+describe('loading a job into the form', () => {
+  it('fills the prompt, size, aspect and seed from the job it was made with', () => {
+    const job = imageJob({ settings: { prompt: 'a lantern at dusk', count: 1, size: 768, aspect: '2:3', width: 512, height: 768,
+      steps: 4, refs: 0, seed: 77, keep_face: false } as unknown as GenerationJob['settings'] })
+    render(<MakeImagePanel busy={false} onSubmit={vi.fn(async () => undefined)} source={job} loadKey={1} />)
+    expect((document.querySelector('textarea') as HTMLTextAreaElement).value).toBe('a lantern at dusk')
+    expect((screen.getByLabelText(/SEED/i) as HTMLInputElement).value).toBe('77')
+    expect((screen.getByLabelText(/SIZE/i) as HTMLSelectElement).value).toBe('768')
+    expect((screen.getByLabelText(/ASPECT/i) as HTMLSelectElement).value).toBe('2:3')
+  })
+})
+
 describe('ImageCandidates', () => {
   it('renders one tile per candidate and marks missing ones', () => {
     const threeWay = imageJob({ candidates: [1, 3] })

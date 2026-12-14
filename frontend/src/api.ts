@@ -74,6 +74,7 @@ export type ImageSettings = {
   steps: number
   refs: number
   seed: number
+  keep_face?: boolean
 }
 
 /** The form for making images. Refs are at most three images. */
@@ -252,6 +253,7 @@ export const api = {
   makeImages: (input: ImageRequest) =>
     request<GenerationJob>('/images', { method: 'POST', body: buildImageForm(input) }),
   candidateUrl: (jobId: string, index: number) => `/api/jobs/${jobId}/candidates/${index}`,
+  refUrl: (jobId: string, number: number) => `/api/jobs/${jobId}/refs/${number}`,
   cancel: (id: string) => request<GenerationJob>(`/jobs/${id}/cancel`, { method: 'POST' }),
   resume: (id: string) => request<GenerationJob>(`/jobs/${id}/resume`, { method: 'POST' }),
   refineRegion: (id: string, box: [number, number, number, number], resolution: 512 | 1024 = 512) =>
