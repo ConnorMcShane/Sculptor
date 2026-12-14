@@ -5,6 +5,7 @@ import { buildImageForm, IMAGE_REFERENCE_LIMIT } from './api'
 import type { GenerationJob, ImageRequest, SetupStatus } from './api'
 import { addReferences, canSubmitImage, CANDIDATE_MIME, MakeImagePanel, REFERENCE_LIMIT_MESSAGE } from './components/MakeImagePanel'
 import { JobQueue } from './components/JobQueue'
+import { editPreviewLabel } from './components/EditPanel'
 import { ImageCandidates } from './components/ImageCandidates'
 
 vi.mock('./ModelViewer', () => ({ ModelViewer: () => <div data-testid="viewer" /> }))
@@ -134,6 +135,33 @@ describe('MakeImagePanel', () => {
     expect(onSubmit.mock.calls[0][0]).toMatchObject({ prompt: 'a gnome', count: 1, size: 1024, aspect: '3:4', seed: null })
     rerender(<MakeImagePanel busy onSubmit={onSubmit} />)
     expect(screen.getByRole('button', { name: /add to queue/i })).toBeDisabled()
+  })
+})
+
+describe('opening a completed edit', () => {
+  it('opens its parent model at that version instead of a model of its own', async () => {
+    const parent = imageJob({ id: 'p1', kind: 'shape', original_name: 'gnome.png', candidates: null, has_model: true,
+      image: { width: 768, height: 1024, size_bytes: 1000, format: 'png' },
+      settings: { resolution: 1024, seed: 5 } as unknown as GenerationJob['settings'] })
+    const edit = imageJob({ id: 'e1', kind: 'edit', original_name: 'Edit: give it a round flat base', candidates: null,
+      has_model: false, settings: { parent: 'p1', version: 1, instruction: 'give it a round flat base', pick: null } as unknown as GenerationJob['settings'] })
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      let body: unknown = { status: 'idle', logs: [] }
+      if (url.endsWith('/api/status')) body = readySetup
+      else if (url.endsWith('/api/jobs')) body = [edit, parent]
+      else if (url.endsWith('/api/jobs/p1/edits')) body = { versions: [], pending: [], accepted: null }
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+    render(<App />)
+    const row = await waitFor(() => {
+      const item = Array.from(document.querySelectorAll<HTMLElement>('.queue-done'))
+        .find((element) => element.textContent?.includes('round flat base'))
+      expect(item).toBeTruthy()
+      return item as HTMLElement
+    })
+    fireEvent.click(row)
+    expect(await screen.findByText(editPreviewLabel(1))).toBeInTheDocument()
   })
 })
 

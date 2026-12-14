@@ -68,7 +68,7 @@ export function UploadPanel({
           <div className="image-caption">
             <span>{sourceJob.original_name}</span>
             <b>
-              {sourceJob.image.width} × {sourceJob.image.height} · source of this render
+              {sourceJob.image ? `${sourceJob.image.width} × ${sourceJob.image.height} · ` : ''}source of this render
             </b>
           </div>
         </div>

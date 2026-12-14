@@ -98,9 +98,13 @@ function App() {
   const [editPick, setEditPick] = useState<EditPick | null>(null)
   const [preview, setPreview] = useState<{ jobId: string; number: number } | null>(null)
   const previewing = preview && preview.jobId === selectedId ? preview.number : null
+  // An edit version to show once its parent job is selected (set when an edit is opened).
+  const pendingVersion = useRef<{ jobId: string; number: number } | null>(null)
   useEffect(() => {
     setEditPick(null)
-    setPreview(null)
+    const pending = pendingVersion.current
+    pendingVersion.current = null
+    setPreview(pending && pending.jobId === selectedId ? pending : null)
   }, [selectedId])
   // The image job just submitted: when it finishes, its candidates open in the viewport.
   const [watchedImageId, setWatchedImageId] = useState<string | null>(null)
@@ -188,6 +192,19 @@ function App() {
     [selectedId],
   )
 
+  /** On load an edit is shown as its parent model at that version, as opening it from the queue does. */
+  function selectJobOnLoad(job: GenerationJob, all: GenerationJob[]) {
+    if (job.kind === 'edit') {
+      const { parent, version } = job.settings as unknown as { parent: string; version: number }
+      if (all.some((item) => item.id === parent)) {
+        pendingVersion.current = { jobId: parent, number: version }
+        setSelectedId(parent)
+        return
+      }
+    }
+    setSelectedId(job.id)
+  }
+
   useEffect(() => {
     let mounted = true
     Promise.all([api.status(), api.jobs(), api.setupProgress()])
@@ -199,8 +216,8 @@ function App() {
         setServerError(null)
         const saved = localStorage.getItem('pixal3d-selected')
         const active = nextJobs.find((job) => job.status === 'running')
-        const chosen = active?.id ?? nextJobs.find((job) => job.id === saved)?.id ?? nextJobs[0]?.id
-        if (chosen) setSelectedId(chosen)
+        const chosen = active ?? nextJobs.find((job) => job.id === saved) ?? nextJobs[0]
+        if (chosen) selectJobOnLoad(chosen, nextJobs)
       })
       .catch((error: unknown) => mounted && setServerError(errorText(error)))
     return () => {
@@ -293,7 +310,7 @@ function App() {
 
   /** Opening a 2D→3D job loads its photo and settings, so they can be changed and generated again. */
   async function loadJobInputs(job: GenerationJob) {
-    setSettings(job.settings as unknown as GenerationSettings)
+    setSettings({ ...defaultSettings, ...(job.settings as unknown as Partial<GenerationSettings>) })
     try {
       const response = await fetch(`/api/jobs/${job.id}/original`, { cache: 'no-cache' })
       if (!response.ok) return
@@ -307,6 +324,19 @@ function App() {
   }
 
   function openJob(jobId: string) {
+    const requested = jobs.find((job) => job.id === jobId)
+    if (requested?.kind === 'edit') {
+      // An edit is not a model of its own: it is one version of its parent, so open the parent at that version.
+      const { parent, version } = requested.settings as unknown as { parent: string; version: number }
+      if (jobs.some((job) => job.id === parent)) {
+        if (parent !== selectedId && !confirmDiscardSculpt()) return
+        const target = { jobId: parent, number: version }
+        if (parent === selectedId) setPreview(target)
+        else pendingVersion.current = target
+        openJob(parent)
+        return
+      }
+    }
     if (jobId !== selectedId && !confirmDiscardSculpt()) return
     if (jobId !== selectedId) setSculptMode(false)
     setSelectedId(jobId)
