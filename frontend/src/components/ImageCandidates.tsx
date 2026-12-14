@@ -4,7 +4,7 @@ import { api, imageSettingsOf } from '../api'
 import { CANDIDATE_MIME } from './MakeImagePanel'
 import type { GenerationJob } from '../api'
 
-/** Candidate grid for a finished image job. Use as input makes a normal Generate 3D job. */
+/** Candidate grid for a finished image job. Use as input loads the image into the photo tab; nothing starts. */
 export function ImageCandidates({
   job,
   onUse,

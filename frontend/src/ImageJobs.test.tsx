@@ -214,8 +214,11 @@ describe('Image jobs in the studio', () => {
     expect(await screen.findByRole('region', { name: /image candidates/i })).toBeInTheDocument()
     fireEvent.click(screen.getAllByRole('button', { name: /use as input/i })[0])
 
-    expect(await screen.findByText(/is waiting its turn/i)).toBeInTheDocument()
-    expect(calls).toContain('POST /api/jobs/img1/candidates/1/use')
+    // The candidate is fetched and loaded into the photo upload; no job is started for it.
+    await waitFor(() => expect(calls).toContain('GET /api/jobs/img1/candidates/1'))
+    // Only the upload's validation call is a POST; no generation job is created.
+    expect(calls.filter((call) => call.startsWith('POST') && !call.includes('/api/validate-image'))).toEqual([])
+    expect(await screen.findByAltText('Selected image for 3D generation')).toBeInTheDocument()
   })
 
   it('the Make image mode is one click away and hides the photo Generate button', async () => {

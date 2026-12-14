@@ -310,14 +310,23 @@ function App() {
     setPage('studio')
   }
 
+  /** Loads a candidate into the photo upload, ready for its settings and a manual Generate. */
   async function useCandidate(job: GenerationJob, index: number) {
     setActionError(null)
-    const next = await api.useCandidate(job.id, index)
-    setJobs((current) => [next, ...current.filter((item) => item.id !== next.id)])
-    // Using a candidate opens the photo flow with the new job selected.
-    setInputMode('photo')
-    setSelectedId(next.id)
-    setPage('studio')
+    try {
+      const response = await fetch(api.candidateUrl(job.id, index), { cache: 'no-cache' })
+      if (!response.ok) throw new Error('Could not load that image.')
+      const blob = await response.blob()
+      if (!confirmDiscardSculpt()) return
+      const picked = new File([blob], `candidate-${index}.png`, { type: blob.type || 'image/png' })
+      setInputMode('photo')
+      setSelectedId(null)
+      setOriginalFile(picked)
+      await acceptFile(picked)
+      setPage('studio')
+    } catch (error) {
+      setActionError(errorText(error))
+    }
   }
 
   async function reuseSource(job: GenerationJob) {

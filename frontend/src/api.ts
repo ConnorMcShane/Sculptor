@@ -252,8 +252,6 @@ export const api = {
   makeImages: (input: ImageRequest) =>
     request<GenerationJob>('/images', { method: 'POST', body: buildImageForm(input) }),
   candidateUrl: (jobId: string, index: number) => `/api/jobs/${jobId}/candidates/${index}`,
-  useCandidate: (jobId: string, index: number) =>
-    request<GenerationJob>(`/jobs/${jobId}/candidates/${index}/use`, { method: 'POST' }),
   cancel: (id: string) => request<GenerationJob>(`/jobs/${id}/cancel`, { method: 'POST' }),
   resume: (id: string) => request<GenerationJob>(`/jobs/${id}/resume`, { method: 'POST' }),
   refineRegion: (id: string, box: [number, number, number, number], resolution: 512 | 1024 = 512) =>
